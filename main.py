@@ -33,197 +33,252 @@ def imwrite_u(path, img):
     return ok
 
 
-# ---------------- 步骤1：定位照片主体并检测齿孔 ----------------
-def _smooth_profile(values, win):
-    win = max(3, int(win) | 1)
-    kernel = np.ones(win, np.float32) / win
-    return np.convolve(values.astype(np.float32), kernel, mode="same")
-
-
+# ---------------- 步骤1：照片定位 + 标准齿孔模板检测 ----------------
 def find_photo_bounds(img_bgr):
     """
-    通过照片边缘的连续亮度变化定位主体矩形。
-    返回 (x0, y0, x1, y1)。不依赖照片内容是横幅还是竖幅。
+    定位中间照片主体。若无法可靠定位，返回 None，禁止盲目填白。
+    返回 (x0, y0, x1, y1)。
     """
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape
-    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
-    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)[0]
+    threshold = int(np.clip(otsu, 25, 130))
+    binary = (gray > threshold).astype(np.uint8)
 
-    # 避开图像最外侧少量边缘，减少扫描黑框/文字对投影的干扰
-    px = _smooth_profile(np.mean(gx[int(h * .12):int(h * .88), :], axis=0), max(9, w // 180))
-    py = _smooth_profile(np.mean(gy[:, int(w * .08):int(w * .92)], axis=1), max(9, h // 180))
+    k = max(15, int(min(h, w) * 0.022) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, k))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(binary, 8)
 
-    def strongest_pair(profile, length, margin=.035):
-        lo = int(length * margin)
-        hi = int(length * (1 - margin))
-        left_end = int(length * .42)
-        right_start = int(length * .58)
-        a0, a1 = lo, min(hi, left_end)
-        b0, b1 = max(lo, right_start), hi
-        if a1 <= a0 or b1 <= b0:
-            return None
-        i = a0 + int(np.argmax(profile[a0:a1]))
-        j = b0 + int(np.argmax(profile[b0:b1]))
-        # 两条边必须围出主体的大部分区域
-        if j - i < length * .42:
-            return None
-        baseline = float(np.median(profile))
-        if profile[i] < max(3.0, baseline * 1.8) or profile[j] < max(3.0, baseline * 1.8):
-            return None
-        return i, j
-
-    xp = strongest_pair(px, w)
-    yp = strongest_pair(py, h)
-    if xp is None or yp is None:
-        return 0, 0, w, h
-    x0, x1 = xp
-    y0, y1 = yp
-    # 防止误把内部物体边缘当作照片边界
-    if (x1 - x0) < w * .45 or (y1 - y0) < h * .35:
-        return 0, 0, w, h
-    return x0, y0, x1, y1
-
-
-def _detect_in_edge_bands(img_bgr, ksize=41, thr=0):
-    """仅在照片主体两条长边外侧寻找候选，排除照片内容中的黑色物体。"""
-    h, w = img_bgr.shape[:2]
-    x0, y0, x1, y1 = find_photo_bounds(img_bgr)
-    # 搜索区只覆盖主体边缘外侧；横竖方向由主体矩形自动决定
-    horizontal = (x1 - x0) >= (y1 - y0)
-    if horizontal:
-        bands = [
-            (max(0, y0 - int(h * .15)), 0, min(h, y0 + int(h * .015)), w),
-            (max(0, y1 - int(h * .015)), 0, min(h, y1 + int(h * .15)), w),
-        ]
-    else:
-        bands = [
-            (0, max(0, x0 - int(w * .15)), h, min(w, x0 + int(w * .015))),
-            (0, max(0, x1 - int(w * .015)), h, min(w, x1 + int(w * .15))),
-        ]
-
-    inv = 255 - img_bgr
-    gray = cv2.cvtColor(inv, cv2.COLOR_BGR2GRAY)
-    gray = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
-    ksize = max(11, int(ksize) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (ksize, ksize))
-    top_hat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
-    if thr <= 0:
-        t, _ = cv2.threshold(top_hat, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-        t = max(float(t), 10.0)
-    else:
-        t = float(thr)
-    _, binary = cv2.threshold(top_hat, t, 255, cv2.THRESH_BINARY)
-    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE,
-                              cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
-    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN,
-                              cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
-
-    boxes = []
-    photo_w, photo_h = max(1, x1 - x0), max(1, y1 - y0)
-    # 齿孔大小随扫描分辨率变化，不使用固定像素阈值
-    scale = max(photo_w, photo_h)
-    min_side = max(6, int(scale * .012))
-    max_side = max(min_side + 1, int(scale * .105))
-    for ya, xa, yb, xb in bands:
-        if yb <= ya or xb <= xa:
+    # 优先选择覆盖画面中央、面积足够大的主体区域
+    candidates = []
+    cx, cy = w / 2.0, h / 2.0
+    for i in range(1, count):
+        x, y, bw, bh, area = stats[i]
+        if bw < w * 0.45 or bh < h * 0.35 or area < h * w * 0.12:
             continue
-        roi = binary[ya:yb, xa:xb]
-        cnts, _ = cv2.findContours(roi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for c in cnts:
-            rx, ry, rw, rh = cv2.boundingRect(c)
-            bw, bh = rw, rh
-            if min(bw, bh) < min_side or max(bw, bh) > max_side:
+        dist = np.hypot((centers[i][0] - cx) / w, (centers[i][1] - cy) / h)
+        score = area / float(h * w) - dist * 0.35
+        candidates.append((score, x, y, x + bw, y + bh))
+    if not candidates:
+        return None
+    _, x0, y0, x1, y1 = max(candidates, key=lambda item: item[0])
+    if (x1 - x0) < w * 0.45 or (y1 - y0) < h * 0.35:
+        return None
+    return int(x0), int(y0), int(x1), int(y1)
+
+
+def _rounded_rect_mask(width, height, radius):
+    width, height = int(width), int(height)
+    radius = max(2, min(int(radius), width // 2, height // 2))
+    mask = np.zeros((height, width), np.uint8)
+    cv2.rectangle(mask, (radius, 0), (width - radius - 1, height - 1), 255, -1)
+    cv2.rectangle(mask, (0, radius), (width - 1, height - radius - 1), 255, -1)
+    for cx, cy in ((radius, radius), (width - 1 - radius, radius),
+                   (radius, height - 1 - radius),
+                   (width - 1 - radius, height - 1 - radius)):
+        cv2.circle(mask, (cx, cy), radius, 255, -1)
+    return mask
+
+
+def _rounded_rect_ring(width, height, radius, thickness):
+    outer = _rounded_rect_mask(width, height, radius)
+    t = max(1, int(thickness))
+    inner = _rounded_rect_mask(width - 2 * t, height - 2 * t,
+                               max(2, radius - t))
+    ring = outer.copy()
+    ring[t:height - t, t:width - t] = cv2.bitwise_and(
+        ring[t:height - t, t:width - t], cv2.bitwise_not(inner))
+    return ring
+
+
+def _template_peaks(edge_map, template, y_start, y_end, min_score=0.085,
+                    min_separation=0):
+    th, tw = template.shape[:2]
+    y_end = min(int(y_end), edge_map.shape[0])
+    y_start = max(0, int(y_start))
+    if y_end - y_start < th or edge_map.shape[1] < tw:
+        return []
+    response = cv2.matchTemplate(edge_map, template, cv2.TM_CCOEFF_NORMED)
+    region = response[y_start:y_end - th + 1, :]
+    local = cv2.dilate(region, np.ones((13, 13), np.uint8))
+    yy, xx = np.where((region >= local) & (region >= min_score))
+    found = sorted(
+        [(float(region[y, x]), float(x + tw / 2.0),
+          float(y + y_start + th / 2.0)) for y, x in zip(yy, xx)],
+        reverse=True
+    )
+    selected = []
+    separation = max(int(min_separation), int(tw * 0.75))
+    for item in found:
+        if all(abs(item[1] - old[1]) >= separation for old in selected):
+            selected.append(item)
+    return selected
+
+
+def _fit_regular_sequence(points, pitch_min, pitch_max, tolerance):
+    """
+    从候选中心拟合等间距序列。允许中间缺孔，但不允许不规则间距。
+    返回 (grid_centers, pitch, inlier_indices, residual)。
+    """
+    if len(points) < 4:
+        return None
+    xs = np.array(sorted([p[1] for p in points]), dtype=np.float32)
+    best = None
+    for i in range(len(xs)):
+        for j in range(i + 1, len(xs)):
+            delta = float(xs[j] - xs[i])
+            for multiple in (1, 2, 3):
+                pitch = delta / multiple
+                if pitch < pitch_min or pitch > pitch_max:
+                    continue
+                phase = xs[i]
+                indices = np.rint((xs - phase) / pitch).astype(int)
+                errors = np.abs(xs - (phase + indices * pitch))
+                keep = errors <= tolerance * pitch
+                # 每个格点最多保留一个候选
+                chosen = {}
+                for idx in np.where(keep)[0]:
+                    key = int(indices[idx])
+                    if key not in chosen or errors[idx] < errors[chosen[key]]:
+                        chosen[key] = int(idx)
+                if len(chosen) < 4:
+                    continue
+                keys = sorted(chosen)
+                residual = float(np.mean([
+                    errors[chosen[key]] / pitch for key in keys
+                ]))
+                # 奖励更多匹配孔位，惩罚较大的拟合残差
+                score = len(keys) - residual * 1.5
+                if best is None or score > best[0]:
+                    best = (score, pitch, chosen, residual, phase)
+    if best is None:
+        return None
+    _, pitch, chosen, residual, _ = best
+    keys = sorted(chosen)
+    centers = [float(points[chosen[k]][1]) for k in keys]
+    # 用实际候选的中位数偏差校正网格起点
+    offsets = [centers[n] - keys[n] * pitch for n in range(len(keys))]
+    phase = float(np.median(offsets))
+    first, last = keys[0], keys[-1]
+    grid = [phase + k * pitch for k in range(first, last + 1)]
+    return grid, float(pitch), keys, residual
+
+
+def _detect_horizontal_film(img_bgr, bounds):
+    """统一在横向胶片坐标中检测上下两排齿孔。"""
+    h, w = img_bgr.shape[:2]
+    x0, y0, x1, y1 = bounds
+    photo_w, photo_h = x1 - x0, y1 - y0
+    short_side = min(photo_w, photo_h)
+    base_w = max(24, int(round(short_side * 0.087)))
+    base_h = max(30, int(round(short_side * 0.110)))
+
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    enhanced = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8)).apply(gray)
+    edge = cv2.Canny(enhanced, 10, 30)
+
+    top_start, top_end = 0, min(h, y0 + int(photo_h * 0.04))
+    bot_start, bot_end = max(0, y1 - int(photo_h * 0.04)), h
+    best = None
+
+    # 在有限的标准尺寸容差内搜索；同一张图只允许一套统一尺寸
+    for scale_step in range(-5, 6):
+        scale = 1.0 + scale_step * 0.03
+        tw = max(20, int(round(base_w * scale)))
+        th = max(24, int(round(base_h * scale)))
+        radius = int(round(min(tw, th) * 0.25))
+        thickness = max(1, int(round(min(tw, th) * 0.018)))
+        template = _rounded_rect_ring(tw, th, radius, thickness)
+
+        top = _template_peaks(edge, template, top_start, top_end,
+                              min_score=0.085, min_separation=int(w * 0.045))
+        bottom = _template_peaks(edge, template, bot_start, bot_end,
+                                 min_score=0.085, min_separation=int(w * 0.045))
+        if len(top) < 4 or len(bottom) < 4:
+            continue
+
+        # 上下两排必须在同一横向位置对应，且匹配分数均达标
+        pairs = []
+        used_bottom = set()
+        align_tol = max(8.0, w * 0.018)
+        for a in top:
+            options = [(abs(a[1] - b[1]), j, b)
+                       for j, b in enumerate(bottom) if j not in used_bottom]
+            if not options:
                 continue
-            ratio = max(bw / float(max(1, bh)), bh / float(max(1, bw)))
-            if ratio > 1.9:
-                continue
-            if cv2.contourArea(c) / float(max(1, bw * bh)) < .28:
-                continue
-            boxes.append([float(xa + rx), float(ya + ry), float(bw), float(bh)])
+            distance, j, b = min(options, key=lambda item: item[0])
+            if distance <= align_tol:
+                used_bottom.add(j)
+                pairs.append(((a[0] + b[0]) / 2.0,
+                              (a[1] + b[1]) / 2.0, a[2], b[2]))
+
+        if len(pairs) < 4:
+            continue
+        pairs.sort(key=lambda p: p[1])
+        pair_points = [(p[0], p[1], 0) for p in pairs]
+        fitted = _fit_regular_sequence(
+            pair_points, pitch_min=tw * 1.75, pitch_max=tw * 2.65,
+            tolerance=0.10
+        )
+        if fitted is None:
+            continue
+        grid, pitch, keys, residual = fitted
+        # 至少四个真实的上下对应孔位，间距拟合误差必须严格受限
+        if len(keys) < 4 or residual > 0.075:
+            continue
+        avg_score = float(np.mean([pairs[k][0] for k in range(len(pairs))]))
+        score = len(keys) * 10.0 + avg_score * 5.0 - residual * 20.0
+        if best is None or score > best[0]:
+            best = (score, tw, th, grid, pairs, residual)
+
+    if best is None:
+        return []
+    _, tw, th, grid, pairs, residual = best
+
+    # 以两排所有有效候选的中位数确定各自中心线
+    top_y = float(np.median([p[2] for p in pairs]))
+    bottom_y = float(np.median([p[3] for p in pairs]))
+    boxes = []
+    for center_x in grid:
+        boxes.append([center_x - tw / 2.0, top_y - th / 2.0, tw, th])
+        boxes.append([center_x - tw / 2.0, bottom_y - th / 2.0, tw, th])
     return boxes
 
 
 def detect_holes(img_bgr, ksize=41, thr=0, rect_ratio=0.28):
     """
-    自动定位照片主体，只在两条胶片长边外侧检测。
-    照片主体旋转为竖幅时，搜索边也随矩形方向自动切换。
+    标准齿孔检测：
+    1) 定位照片主体；
+    2) 自动判断横幅/竖幅胶片方向；
+    3) 用统一圆角矩形模板匹配；
+    4) 要求两排尺寸、位置、周期互相验证。
+    不满足硬性约束时返回空结果，不冒险填白。
     """
-    return _detect_in_edge_bands(img_bgr, ksize=ksize, thr=thr)
+    bounds = find_photo_bounds(img_bgr)
+    if bounds is None:
+        return []
+
+    h, w = img_bgr.shape[:2]
+    x0, y0, x1, y1 = bounds
+    if (x1 - x0) >= (y1 - y0):
+        return _detect_horizontal_film(img_bgr, bounds)
+
+    # 竖幅：顺时针旋转到统一横向坐标，检测后再映射回原图
+    rotated = cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)
+    rh, rw = rotated.shape[:2]
+    rotated_bounds = (h - y1, x0, h - y0, x1)
+    rotated_boxes = _detect_horizontal_film(rotated, rotated_bounds)
+    boxes = []
+    for x, y, bw, bh in rotated_boxes:
+        boxes.append([y, h - (x + bw), bh, bw])
+    return boxes
 
 
 # ---------------- 按排 + 等间距补全 ----------------
 def complete_grid(boxes, shape, tol=0.45):
-    if not boxes:
-        return []
-    b = np.array(boxes, dtype=float)
-    if len(b) < 3:
-        return b.tolist()
-
-    cx = b[:, 0] + b[:, 2] / 2.0
-    cy = b[:, 1] + b[:, 3] / 2.0
-    bw, bh = b[:, 2], b[:, 3]
-
-    # 孔的长边水平 → 两排是上下分布
-    long_horizontal = np.median(bw / np.maximum(bh, 1e-6)) > 1.0
-    sep = cy if long_horizontal else cx        # 分排方向
-    run = cx if long_horizontal else cy        # 沿排方向
-
-    order = np.argsort(sep)
-    s = sep[order]
-    groups = []
-    if len(s) >= 4:
-        gaps = np.diff(s)
-        gi = int(np.argmax(gaps))
-        size_sep = np.median(bh if long_horizontal else bw)
-        if gaps[gi] > 1.8 * size_sep:          # 两排分离显著
-            groups = [order[:gi + 1], order[gi + 1:]]
-    if not groups:
-        groups = [order]
-
-    out = []
-    for g in groups:
-        if len(g) == 0:
-            continue
-        g = g[np.argsort(run[g])]
-        u, v = run[g], sep[g]
-
-        # 剔除不在这条排上的离群点
-        v_med = np.median(v)
-        v_dev = np.abs(v - v_med)
-        thr_v = max(np.median(v_dev) * 4.0,
-                    0.6 * np.median(bh if long_horizontal else bw))
-        keep = v_dev <= thr_v
-        if keep.sum() >= 2:
-            g, u, v = g[keep], run[g[keep]], sep[g[keep]]
-
-        if len(g) < 2:
-            out.extend(b[g].tolist())
-            continue
-
-        du = np.diff(u)
-        du = du[du > 0]
-        if len(du) == 0:
-            out.extend(b[g].tolist())
-            continue
-        # 用偏小的间距估 pitch，防止缺孔把中位数拉大
-        pitch = float(np.median(du[du <= np.percentile(du, 60)]))
-
-        w_m = float(np.median(bw[g]))
-        h_m = float(np.median(bh[g]))
-        v_m = float(np.median(v))
-
-        u0, u1 = float(u.min()), float(u.max())
-        n = int(round((u1 - u0) / pitch)) + 1
-        for i in range(n):
-            ui = u0 + i * pitch
-            if np.min(np.abs(u - ui)) > tol * pitch:      # 缺失则补
-                if long_horizontal:
-                    out.append([ui - w_m / 2, v_m - h_m / 2, w_m, h_m])
-                else:
-                    out.append([v_m - w_m / 2, ui - h_m / 2, w_m, h_m])
-        out.extend(b[g].tolist())
-    return out
+    # detect_holes 已经完成两排配对和等间距补全；不再二次猜测或改变几何尺寸。
+    return list(boxes)
 
 
 # ---------------- 步骤2：生成白色掩膜 ----------------
