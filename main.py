@@ -93,13 +93,13 @@ def _detect_in_edge_bands(img_bgr, ksize=41, thr=0):
     horizontal = (x1 - x0) >= (y1 - y0)
     if horizontal:
         bands = [
-            (max(0, y0 - int(h * .025)), 0, min(h, y0 + int(h * .015)), w),
-            (max(0, y1 - int(h * .015)), 0, min(h, y1 + int(h * .025)), w),
+            (max(0, y0 - int(h * .15)), 0, min(h, y0 + int(h * .015)), w),
+            (max(0, y1 - int(h * .015)), 0, min(h, y1 + int(h * .15)), w),
         ]
     else:
         bands = [
-            (0, max(0, x0 - int(w * .025)), h, min(w, x0 + int(w * .015))),
-            (0, max(0, x1 - int(w * .015)), h, min(w, x1 + int(w * .025))),
+            (0, max(0, x0 - int(w * .15)), h, min(w, x0 + int(w * .015))),
+            (0, max(0, x1 - int(w * .015)), h, min(w, x1 + int(w * .15))),
         ]
 
     inv = 255 - img_bgr
