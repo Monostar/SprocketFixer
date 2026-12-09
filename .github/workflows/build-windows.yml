@@ -9,7 +9,27 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: Algorithm tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest
+      - name: Run algorithm tests
+        run: python -m pytest -q
+
   build-windows:
+    needs: test
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -33,6 +53,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
   build-macos:
+    needs: test
     name: Build macOS (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     strategy:
