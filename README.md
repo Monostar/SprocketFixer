@@ -38,3 +38,8 @@ build.bat
 ## GitHub Actions
 
 推送到 `main` 后会自动构建 Windows x64 单文件 EXE。可在仓库的 Actions 页面下载 `SprocketFixer-Windows-x64` 构建产物；也可在 Actions 页面手动运行 `Build Windows EXE`。
+
+
+## 构建状态
+
+每次更新 `main` 分支都会触发 Windows x64 EXE 自动构建。
