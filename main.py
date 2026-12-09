@@ -33,7 +33,7 @@ def imwrite_u(path, img):
     return ok
 
 
-# ---------------- 步骤1：照片定位 + 标准齿孔模板检测 ----------------
+# ---------------- 步骤1：照片定位 + 原图齿孔定位（尺寸作为识别约束） ----------------
 def find_photo_bounds(img_bgr):
     """
     定位中间照片主体。若无法可靠定位，返回 None，禁止盲目填白。
@@ -140,8 +140,8 @@ def _template_peaks(edge_map, template, y_start, y_end, min_score=0.085,
 
 def _fit_regular_sequence(points, pitch_min, pitch_max, tolerance):
     """
-    从候选中心拟合等间距序列。允许中间缺孔，但不允许不规则间距。
-    返回 (grid_centers, pitch, inlier_indices, residual)。
+    从真实候选中心拟合等间距关系，用于剔除误检。
+    只返回原图中实际存在的内点，不生成缺失孔位。
     """
     if len(points) < 4:
         return None
@@ -310,9 +310,9 @@ def detect_holes(img_bgr, ksize=41, thr=0, rect_ratio=0.28):
     boxes = _detect_horizontal_film(rotated, rotated_bounds)
     return [[y, h - (x + bw), bh, bw] for x, y, bw, bh in boxes]
 
-# ---------------- 按排 + 等间距补全 ----------------
+# ---------------- 按排校验（只筛选，不生成缺失位置） ----------------
 def complete_grid(boxes, shape, tol=0.45):
-    # detect_holes 已经完成两排配对和等间距补全；不再二次猜测或改变几何尺寸。
+    # 只保留真实检测框；不按网格补齐未检测到的齿孔。
     return list(boxes)
 
 
@@ -454,7 +454,7 @@ class App:
             self.status_var.set(
                 "⚠ 未检测到齿孔（齿孔与片基对比不足）。请切到【加孔】模式手动点击齿孔位置。")
         else:
-            self.status_var.set(f"检测到 {len(raw)} 个候选，补全后共 {len(self.boxes)} 个齿孔")
+            self.status_var.set(f"实际识别并通过排列校验：{len(self.boxes)} 个齿孔")
 
     # ---- 重绘 ----
     def refresh(self):
