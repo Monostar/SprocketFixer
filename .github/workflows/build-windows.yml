@@ -32,3 +32,37 @@ jobs:
           path: dist/SprocketFixer.exe
           if-no-files-found: error
           retention-days: 30
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+      - name: Build macOS app
+        run: pyinstaller --noconfirm --clean --windowed --name SprocketFixer --collect-all cv2 --collect-all PIL --hidden-import=tkinter --hidden-import=tkinter.ttk --hidden-import=tkinter.filedialog --hidden-import=tkinter.messagebox main.py
+      - name: Package app
+        run: ditto -c -k --sequesterRsrc --keepParent dist/SprocketFixer.app dist/SprocketFixer-macOS-${{ matrix.arch }}.zip
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: SprocketFixer-macOS-${{ matrix.arch }}
+          path: dist/SprocketFixer-macOS-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 30
