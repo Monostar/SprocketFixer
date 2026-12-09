@@ -24,15 +24,16 @@ def test_sequence_filter_never_invents_missing_holes():
 
 def test_standard_size_is_placed_at_real_centers():
     pairs = [
-        (0.99, 123.0, 30.0, 470.0),
-        (0.98, 321.0, 31.0, 471.0),
+        (0.99, 123.0, 120.0, 30.0, 126.0, 470.0),
+        (0.98, 321.0, 318.0, 31.0, 324.0, 471.0),
     ]
     boxes = _boxes_from_detected_pairs(pairs, standard_w=108, standard_h=150)
     assert len(boxes) == 4
-    assert boxes[0] == [69.0, -45.0, 108.0, 150.0]
-    assert boxes[1] == [69.0, 395.0, 108.0, 150.0]
-    assert boxes[2] == [267.0, -44.0, 108.0, 150.0]
-    assert boxes[3] == [267.0, 396.0, 108.0, 150.0]
+    # 上下排各自保留原图测得的 X 中心，不使用两排平均位置。
+    assert boxes[0] == [66.0, -45.0, 108.0, 150.0]
+    assert boxes[1] == [72.0, 395.0, 108.0, 150.0]
+    assert boxes[2] == [264.0, -44.0, 108.0, 150.0]
+    assert boxes[3] == [270.0, 396.0, 108.0, 150.0]
 
 
 def test_fill_changes_only_masked_pixels():
