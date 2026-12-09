@@ -239,10 +239,10 @@ def _detect_horizontal_film(img_bgr, bounds):
     # 以两排所有有效候选的中位数确定各自中心线
     top_y = float(np.median([p[2] for p in pairs]))
     bottom_y = float(np.median([p[3] for p in pairs]))
-    # 模板负责定位边界；填白范围略大于模板检测框，覆盖齿孔可见的暗色边缘。
-    # 放大比例对整张图固定，所有孔保持完全相同的宽高。
-    fill_w = tw * 1.12
-    fill_h = th * 1.12
+    # 模板利用明暗反差定位齿孔轮廓；填白时只略微越过轮廓，清除残留边线。
+    # 将原先 12% 的扩张收窄到 4%，避免侵入周围片基；所有齿孔仍使用统一尺寸。
+    fill_w = tw * 1.04
+    fill_h = th * 1.04
     boxes = []
     for center_x in grid:
         boxes.append([center_x - fill_w / 2.0, top_y - fill_h / 2.0,
