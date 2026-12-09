@@ -527,8 +527,11 @@ class App:
         default = os.path.splitext(os.path.basename(self.path))[0] + "_holes.png"
         out_path = filedialog.asksaveasfilename(
             defaultextension=".png", initialfile=default,
-            filetypes=[("PNG", "*.png"), ("TIFF", "*.tif"), ("JPEG", "*.jpg")])
+            filetypes=[("PNG", "*.png"), ("TIFF", "*.tif *.tiff")])
         if not out_path:
+            return
+        if os.path.splitext(out_path)[1].lower() in (".jpg", ".jpeg"):
+            messagebox.showwarning(APP_NAME, "JPEG 是有损格式，无法保证齿孔保存后仍为纯白。请使用 PNG 或 TIFF。")
             return
         mask = build_mask(self.img.shape, self.boxes,
                           pad=0, radius=0.25)
