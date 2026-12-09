@@ -1,7 +1,7 @@
 # SprocketFixer
 
 <p align="center">
-  <img src="assets/logo.svg" width="180" alt="SprocketFixer classic film logo">
+  <img src="assets/SprocketFixer-Icon.jpg" width="180" alt="SprocketFixer classic film logo">
 </p>
 
 胶片翻拍后恢复白色齿孔的 Windows / macOS 桌面工具。
@@ -37,7 +37,7 @@
 需要 Python 3.11 和可用的 Tkinter：
 
 ```bash
-python scripts/generate_icon.py
+python scripts/generate_icon.py  # builds the Windows .ico and macOS .icns from the approved artwork
 pyinstaller --noconfirm --clean --onefile --windowed --name SprocketFixer --icon assets/SprocketFixer.ico --collect-all cv2 --collect-all PIL --hidden-import=tkinter --hidden-import=tkinter.ttk --hidden-import=tkinter.filedialog --hidden-import=tkinter.messagebox main.py
 ```
 
