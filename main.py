@@ -243,10 +243,12 @@ def _detect_horizontal_film(img_bgr, bounds=None):
             distance, j, b = min(options, key=lambda item: item[0])
             if distance <= align_tol:
                 used_bottom.add(j)
+                # 保留上下排各自的真实中心；平均 X 只用于周期性校验，
+                # 不能把一排的位置强行复制到另一排。
                 pairs.append((
                     (a[0] + b[0]) / 2.0,
                     (a[1] + b[1]) / 2.0,
-                    a[2], b[2]
+                    a[1], a[2], b[1], b[2]
                 ))
         if len(pairs) < 4:
             continue
@@ -282,13 +284,17 @@ def _detect_horizontal_film(img_bgr, bounds=None):
 def _boxes_from_detected_pairs(pairs, standard_w, standard_h):
     """将标准尺寸放到真实检测中心；不插值、不补齐任何未检测位置。"""
     boxes = []
-    for _score, center_x, top_y, bottom_y in pairs:
-        for center_y in (top_y, bottom_y):
-            boxes.append([
-                float(center_x) - standard_w / 2.0,
-                float(center_y) - standard_h / 2.0,
-                float(standard_w), float(standard_h)
-            ])
+    for _score, _mean_x, top_x, top_y, bottom_x, bottom_y in pairs:
+        boxes.append([
+            float(top_x) - standard_w / 2.0,
+            float(top_y) - standard_h / 2.0,
+            float(standard_w), float(standard_h)
+        ])
+        boxes.append([
+            float(bottom_x) - standard_w / 2.0,
+            float(bottom_y) - standard_h / 2.0,
+            float(standard_w), float(standard_h)
+        ])
     return boxes
 
 def detect_holes(img_bgr, ksize=41, thr=0, rect_ratio=0.28):
