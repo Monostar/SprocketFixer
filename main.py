@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 胶片齿孔修复工具
-流程：照片/胶片方向定位 -> 双排齿孔定位 -> 固定比例掩膜 -> 纯白填充
+流程：照片/胶片方向定位 -> 原图齿孔候选识别 -> 尺寸/周期校验 -> 实际中心定位 -> 固定比例掩膜
 """
 import os
 import sys
@@ -178,19 +178,16 @@ def _fit_regular_sequence(points, pitch_min, pitch_max, tolerance):
         return None
     _, pitch, chosen, residual, _ = best
     keys = sorted(chosen)
-    centers = [float(points[chosen[k]][1]) for k in keys]
-    # 用实际候选的中位数偏差校正网格起点
-    offsets = [centers[n] - keys[n] * pitch for n in range(len(keys))]
-    phase = float(np.median(offsets))
-    first, last = keys[0], keys[-1]
-    grid = [phase + k * pitch for k in range(first, last + 1)]
-    return grid, float(pitch), keys, residual
+    # 只返回原图中真实检测到、且通过周期性校验的候选点。
+    # 绝不根据网格生成缺失位置，避免凭空制造齿孔。
+    inlier_points = [points[chosen[k]] for k in keys]
+    return inlier_points, float(pitch), keys, residual
 
 
 def _detect_horizontal_film(img_bgr, bounds=None):
     """
     在统一的横向胶片坐标中检测上下两排齿孔。
-    齿孔尺寸由扫描图长边比例决定；反差边缘模板只负责定位中心。
+    齿孔标准尺寸由扫描图长边比例决定；尺寸约束候选匹配，最终中心必须来自原图真实检测。
     """
     h, w = img_bgr.shape[:2]
     long_edge = float(max(h, w))
@@ -263,47 +260,42 @@ def _detect_horizontal_film(img_bgr, bounds=None):
         )
         if fitted is None:
             continue
-        grid, pitch, keys, residual = fitted
-        if len(keys) < 4 or residual > 0.075:
+        inlier_pairs, pitch, keys, residual = fitted
+        if len(inlier_pairs) < 4 or residual > 0.075:
             continue
 
-        average_score = float(np.mean([p[0] for p in pairs]))
-        score = len(keys) * 10.0 + average_score * 5.0 - residual * 20.0
+        average_score = float(np.mean([p[0] for p in inlier_pairs]))
+        score = len(inlier_pairs) * 10.0 + average_score * 5.0 - residual * 20.0
         if best is None or score > best[0]:
-            best = (score, grid, pairs, residual, pitch)
+            best = (score, inlier_pairs, residual, pitch)
 
     if best is None:
         return []
 
-    _, grid, pairs, residual, pitch = best
+    _, inlier_pairs, residual, pitch = best
 
-    # 上下两排分别拟合中心线，允许轻微倾斜，不强行压成水平直线。
-    xs = np.asarray([p[1] for p in pairs], dtype=np.float32)
-    top_ys = np.asarray([p[2] for p in pairs], dtype=np.float32)
-    bottom_ys = np.asarray([p[3] for p in pairs], dtype=np.float32)
-    top_line = np.polyfit(xs, top_ys, 1)
-    bottom_line = np.polyfit(xs, bottom_ys, 1)
+    # 位置只取自原图中实际匹配到的上下排齿孔中心。
+    # 固定比例尺寸用于约束检测和生成填充框，不用于推算/补造位置。
+    return _boxes_from_detected_pairs(inlier_pairs, standard_w, standard_h)
 
-    # 最终填白框不扩大、不缩小，完全由长边比例决定。
+
+def _boxes_from_detected_pairs(pairs, standard_w, standard_h):
+    """将标准尺寸放到真实检测中心；不插值、不补齐任何未检测位置。"""
     boxes = []
-    for center_x in grid:
-        top_y = float(np.polyval(top_line, center_x))
-        bottom_y = float(np.polyval(bottom_line, center_x))
-        boxes.append([
-            center_x - standard_w / 2.0, top_y - standard_h / 2.0,
-            float(standard_w), float(standard_h)
-        ])
-        boxes.append([
-            center_x - standard_w / 2.0, bottom_y - standard_h / 2.0,
-            float(standard_w), float(standard_h)
-        ])
+    for _score, center_x, top_y, bottom_y in pairs:
+        for center_y in (top_y, bottom_y):
+            boxes.append([
+                float(center_x) - standard_w / 2.0,
+                float(center_y) - standard_h / 2.0,
+                float(standard_w), float(standard_h)
+            ])
     return boxes
 
 def detect_holes(img_bgr, ksize=41, thr=0, rect_ratio=0.28):
     """
     统一检测横幅和竖幅底片。
     先检查照片主体，再按扫描图方向统一坐标，只在胶片两端的边缘带检测。
-    齿孔尺寸由扫描图长边比例固定，反差边缘只辅助定位。
+    齿孔尺寸由扫描图长边比例约束检测，位置只采用原图实际识别到的候选点。
     """
     bounds = find_photo_bounds(img_bgr)
     if bounds is None:
