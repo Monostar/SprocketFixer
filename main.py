@@ -65,6 +65,28 @@ def find_photo_bounds(img_bgr):
     _, x0, y0, x1, y1 = max(candidates, key=lambda item: item[0])
     if (x1 - x0) < w * 0.45 or (y1 - y0) < h * 0.35:
         return None
+    # 竖幅底片的暗色边缘容易被照片中的建筑/阴影连通区域干扰。
+    # 此时用照片中央区域的亮度投影，重新定位左右及上下边界。
+    if (x1 - x0) < (y1 - y0):
+        px = gray[int(h * 0.25):int(h * 0.75), :].mean(axis=0)
+        sx = np.convolve(px, np.ones(21, dtype=np.float32) / 21.0, mode="same")
+        dx = np.gradient(sx)
+        lx, rx = int(w * 0.10), int(w * 0.45)
+        rx0, rx1 = int(w * 0.55), int(w * 0.92)
+        refined_x0 = lx + int(np.argmax(dx[lx:rx]))
+        refined_x1 = rx0 + int(np.argmin(dx[rx0:rx1]))
+
+        py = gray[:, int(w * 0.35):int(w * 0.65)].mean(axis=1)
+        sy = np.convolve(py, np.ones(21, dtype=np.float32) / 21.0, mode="same")
+        dy = np.gradient(sy)
+        ty0, ty1 = int(h * 0.02), int(h * 0.25)
+        by0, by1 = int(h * 0.75), int(h * 0.99)
+        refined_y0 = ty0 + int(np.argmax(dy[ty0:ty1]))
+        refined_y1 = by0 + int(np.argmin(dy[by0:by1]))
+
+        if (refined_x1 - refined_x0) > w * 0.35 and (refined_y1 - refined_y0) > h * 0.45:
+            x0, y0, x1, y1 = refined_x0, refined_y0, refined_x1, refined_y1
+
     return int(x0), int(y0), int(x1), int(y1)
 
 
@@ -170,9 +192,11 @@ def _detect_horizontal_film(img_bgr, bounds):
     h, w = img_bgr.shape[:2]
     x0, y0, x1, y1 = bounds
     photo_w, photo_h = x1 - x0, y1 - y0
-    short_side = min(photo_w, photo_h)
-    base_w = max(24, int(round(short_side * 0.087)))
-    base_h = max(30, int(round(short_side * 0.110)))
+    # 齿孔像素尺寸由整张扫描图的分辨率决定，不再随照片主体长宽变化。
+    # 这可避免竖幅照片因主体短边较长而把模板估得过大。
+    scan_short_side = min(h, w)
+    base_w = max(24, int(round(scan_short_side * 0.039)))
+    base_h = max(30, int(round(scan_short_side * 0.050)))
 
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     enhanced = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8)).apply(gray)
@@ -201,7 +225,7 @@ def _detect_horizontal_film(img_bgr, bounds):
         # 上下两排必须在同一横向位置对应，且匹配分数均达标
         pairs = []
         used_bottom = set()
-        align_tol = max(8.0, w * 0.018)
+        align_tol = max(8.0, w * 0.025)
         for a in top:
             options = [(abs(a[1] - b[1]), j, b)
                        for j, b in enumerate(bottom) if j not in used_bottom]
@@ -218,7 +242,7 @@ def _detect_horizontal_film(img_bgr, bounds):
         pairs.sort(key=lambda p: p[1])
         pair_points = [(p[0], p[1], 0) for p in pairs]
         fitted = _fit_regular_sequence(
-            pair_points, pitch_min=tw * 1.75, pitch_max=tw * 2.65,
+            pair_points, pitch_min=tw * 2.8, pitch_max=tw * 3.8,
             tolerance=0.10
         )
         if fitted is None:
