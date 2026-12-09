@@ -410,46 +410,12 @@ class App:
         self.canvas.pack(padx=8, pady=4)
         self.canvas.bind("<Button-1>", self.on_canvas_click)
 
-        # 参数区
-        par = tk.Frame(self.root, bg="#202020")
-        par.pack(fill="x", padx=8, pady=4)
-
-        def make_slider(parent, row, col, label, frm, to, init, cb, fmt=lambda v: str(int(v))):
-            tk.Label(parent, text=label, bg="#202020", fg="white",
-                     width=10, anchor="w").grid(row=row, column=col * 3,
-                                                sticky="w", padx=(4, 2))
-            var = tk.DoubleVar(value=init)
-            ttk.Scale(parent, from_=frm, to=to, variable=var,
-                      command=cb, orient="horizontal",
-                      length=150).grid(row=row, column=col * 3 + 1, padx=2, pady=2)
-            lbl = tk.Label(parent, text=fmt(init), bg="#202020", fg="#8fd6ff",
-                           width=6, anchor="w")
-            lbl.grid(row=row, column=col * 3 + 2, sticky="w")
-            return var, lbl
-
-        self.var_pad, self.lbl_pad = make_slider(
-            par, 0, 0, "扩边 pad", -3, 3, 0, self.on_display_param)
-        self.var_radius, self.lbl_radius = make_slider(
-            par, 0, 1, "圆角比例", 0, 0.5, 0.25, self.on_display_param,
-            fmt=lambda v: f"{v:.2f}")
+        # 齿孔尺寸与圆角由胶片长边比例固定，不提供改变填白几何尺寸的滑块。
+        # 预览与保存共用同一套固定掩膜参数，避免显示和导出结果不一致。
 
         self.status_var = tk.StringVar(value="就绪：请先打开一张已去色罩的翻拍图")
         tk.Label(self.root, textvariable=self.status_var, bg="#181818",
                  fg="#cccccc", anchor="w", padx=8).pack(fill="x")
-
-    # ---- 参数变化 ----
-    def on_display_param(self, *_):
-        self.lbl_pad.config(text=str(int(self.var_pad.get())))
-        self.lbl_radius.config(text=f"{self.var_radius.get():.2f}")
-        self._schedule(self.refresh)
-
-    def _schedule(self, fn):
-        if self._job is not None:
-            try:
-                self.root.after_cancel(self._job)
-            except Exception:
-                pass
-        self._job = self.root.after(250, lambda: (setattr(self, "_job", None), fn()))
 
     # ---- 坐标映射 ----
     def _to_image(self, cx, cy):
@@ -511,8 +477,7 @@ class App:
         base = self.img
         if self.var_preview.get() and self.boxes:
             mask = build_mask(self.img.shape, self.boxes,
-                              pad=int(self.var_pad.get()),
-                              radius=self.var_radius.get())
+                              pad=0, radius=0.25)
             base = apply_white(self.img, mask)
 
         disp = cv2.resize(base, (dw, dh), interpolation=cv2.INTER_AREA)
@@ -566,8 +531,7 @@ class App:
         if not out_path:
             return
         mask = build_mask(self.img.shape, self.boxes,
-                          pad=int(self.var_pad.get()),
-                          radius=self.var_radius.get())
+                          pad=0, radius=0.25)
         out = apply_white(self.img, mask)
         if imwrite_u(out_path, out):
             self.status_var.set(f"已保存：{out_path}")
