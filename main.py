@@ -33,46 +33,123 @@ def imwrite_u(path, img):
     return ok
 
 
-# ---------------- 步骤1：反相检测齿孔 ----------------
-def detect_holes(img_bgr, ksize=41, thr=0, rect_ratio=0.55):
-    inv = 255 - img_bgr                                   # 反相回去
-    g = cv2.cvtColor(inv, cv2.COLOR_BGR2GRAY)
-    g = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8)).apply(g)
+# ---------------- 步骤1：定位照片主体并检测齿孔 ----------------
+def _smooth_profile(values, win):
+    win = max(3, int(win) | 1)
+    kernel = np.ones(win, np.float32) / win
+    return np.convolve(values.astype(np.float32), kernel, mode="same")
 
-    ksize = int(ksize) | 1
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (ksize, ksize))
-    # 顶帽：只留下“比周围亮、且比核小”的斑块，大片片基被滤掉
-    tophat = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, kernel)
 
-    if thr <= 0:
-        t, _ = cv2.threshold(tophat, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
-        t = max(t, 12)
+def find_photo_bounds(img_bgr):
+    """
+    通过照片边缘的连续亮度变化定位主体矩形。
+    返回 (x0, y0, x1, y1)。不依赖照片内容是横幅还是竖幅。
+    """
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+
+    # 避开图像最外侧少量边缘，减少扫描黑框/文字对投影的干扰
+    px = _smooth_profile(np.mean(gx[int(h * .12):int(h * .88), :], axis=0), max(9, w // 180))
+    py = _smooth_profile(np.mean(gy[:, int(w * .08):int(w * .92)], axis=1), max(9, h // 180))
+
+    def strongest_pair(profile, length, margin=.035):
+        lo = int(length * margin)
+        hi = int(length * (1 - margin))
+        left_end = int(length * .42)
+        right_start = int(length * .58)
+        a0, a1 = lo, min(hi, left_end)
+        b0, b1 = max(lo, right_start), hi
+        if a1 <= a0 or b1 <= b0:
+            return None
+        i = a0 + int(np.argmax(profile[a0:a1]))
+        j = b0 + int(np.argmax(profile[b0:b1]))
+        # 两条边必须围出主体的大部分区域
+        if j - i < length * .42:
+            return None
+        baseline = float(np.median(profile))
+        if profile[i] < max(3.0, baseline * 1.8) or profile[j] < max(3.0, baseline * 1.8):
+            return None
+        return i, j
+
+    xp = strongest_pair(px, w)
+    yp = strongest_pair(py, h)
+    if xp is None or yp is None:
+        return 0, 0, w, h
+    x0, x1 = xp
+    y0, y1 = yp
+    # 防止误把内部物体边缘当作照片边界
+    if (x1 - x0) < w * .45 or (y1 - y0) < h * .35:
+        return 0, 0, w, h
+    return x0, y0, x1, y1
+
+
+def _detect_in_edge_bands(img_bgr, ksize=41, thr=0):
+    """仅在照片主体两条长边外侧寻找候选，排除照片内容中的黑色物体。"""
+    h, w = img_bgr.shape[:2]
+    x0, y0, x1, y1 = find_photo_bounds(img_bgr)
+    # 搜索区只覆盖主体边缘外侧；横竖方向由主体矩形自动决定
+    horizontal = (x1 - x0) >= (y1 - y0)
+    if horizontal:
+        bands = [
+            (max(0, y0 - int(h * .025)), 0, min(h, y0 + int(h * .015)), w),
+            (max(0, y1 - int(h * .015)), 0, min(h, y1 + int(h * .025)), w),
+        ]
     else:
-        t = thr
-    _, th = cv2.threshold(tophat, t, 255, cv2.THRESH_BINARY)
+        bands = [
+            (0, max(0, x0 - int(w * .025)), h, min(w, x0 + int(w * .015))),
+            (0, max(0, x1 - int(w * .015)), h, min(w, x1 + int(w * .025))),
+        ]
 
-    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE,
-                          cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
-    th = cv2.morphologyEx(th, cv2.MORPH_OPEN,
-                          cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+    inv = 255 - img_bgr
+    gray = cv2.cvtColor(inv, cv2.COLOR_BGR2GRAY)
+    gray = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
+    ksize = max(11, int(ksize) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (ksize, ksize))
+    top_hat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
+    if thr <= 0:
+        t, _ = cv2.threshold(top_hat, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        t = max(float(t), 10.0)
+    else:
+        t = float(thr)
+    _, binary = cv2.threshold(top_hat, t, 255, cv2.THRESH_BINARY)
+    binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE,
+                              cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5)))
+    binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN,
+                              cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
 
-    cnts, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    H, W = g.shape
-    img_area = float(H * W)
     boxes = []
-    for c in cnts:
-        x, y, w, h = cv2.boundingRect(c)
-        if w < 8 or h < 6:
+    photo_w, photo_h = max(1, x1 - x0), max(1, y1 - y0)
+    # 齿孔大小随扫描分辨率变化，不使用固定像素阈值
+    scale = max(photo_w, photo_h)
+    min_side = max(6, int(scale * .012))
+    max_side = max(min_side + 1, int(scale * .105))
+    for ya, xa, yb, xb in bands:
+        if yb <= ya or xb <= xa:
             continue
-        ar = max(w / float(h), h / float(w))
-        if ar > 3.0:                                      # 太细长的不是孔
-            continue
-        if cv2.contourArea(c) / float(w * h) < rect_ratio:  # 矩形度
-            continue
-        if (w * h) > 0.02 * img_area:                     # 太大的不是孔
-            continue
-        boxes.append([float(x), float(y), float(w), float(h)])
+        roi = binary[ya:yb, xa:xb]
+        cnts, _ = cv2.findContours(roi, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for c in cnts:
+            rx, ry, rw, rh = cv2.boundingRect(c)
+            bw, bh = rw, rh
+            if min(bw, bh) < min_side or max(bw, bh) > max_side:
+                continue
+            ratio = max(bw / float(max(1, bh)), bh / float(max(1, bw)))
+            if ratio > 1.9:
+                continue
+            if cv2.contourArea(c) / float(max(1, bw * bh)) < .28:
+                continue
+            boxes.append([float(xa + rx), float(ya + ry), float(bw), float(bh)])
     return boxes
+
+
+def detect_holes(img_bgr, ksize=41, thr=0, rect_ratio=0.28):
+    """
+    自动定位照片主体，只在两条胶片长边外侧检测。
+    照片主体旋转为竖幅时，搜索边也随矩形方向自动切换。
+    """
+    return _detect_in_edge_bands(img_bgr, ksize=ksize, thr=thr)
 
 
 # ---------------- 按排 + 等间距补全 ----------------
