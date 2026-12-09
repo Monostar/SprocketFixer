@@ -1,55 +1,52 @@
 # SprocketFixer
 
+<p align="center">
+  <img src="assets/logo.svg" width="180" alt="SprocketFixer classic film logo">
+</p>
+
 胶片翻拍后恢复白色齿孔的 Windows / macOS 桌面工具。
 
 ## 功能
 
 - 打开去色罩后的胶片翻拍图（JPG/JPEG、PNG、TIFF、BMP）。
-- 识别横幅 / 竖幅扫描方向，将竖幅照片旋转到统一坐标系检测，再映射回原图。
-- 以扫描图长边为基准，按固定比例生成齿孔尺寸；反差边缘只辅助定位，不决定最终填白边界。
-- 使用圆角矩形模板识别齿孔，并以两排位置对应、统一尺寸和固定周期作为硬性几何约束。
-- 根据两排齿孔共同拟合排列周期，补全少量漏检位置；约束不成立时拒绝自动填白，避免误伤照片或片基。
-- 上下两排分别拟合中心线，兼容轻微旋转和透视偏移；填白尺寸固定，不随检测模板的微小缩放而变化。
+- 识别横幅 / 竖幅扫描方向；竖幅照片先旋转到统一坐标系检测，再映射回原图。
+- 以扫描图长边比例计算标准齿孔宽高和圆角，作为识别模板的尺寸先验，帮助排除不符合规格的候选。
+- 在原图两侧的实际齿孔区域定位候选中心；上下两排独立检测、配对，并用排列周期校验误检。
+- **只在原图中实际识别到并通过校验的位置生成填充区域；不按等间距网格补造漏检齿孔。**
+- 允许轻微位置偏差；最终填充框使用标准比例尺寸，并以真实检测中心为基准。
 - 在预览中检查检测框；可手动添加或删除齿孔。
-- 将掩膜覆盖的像素直接写为纯白色（BGR/RGB 均为 255），不做灰色羽化混合。
-- 齿孔尺寸和圆角比例固定，预览、手动添加和导出共用同一套几何参数；不提供扩边滑块。
+- 掩膜覆盖的像素直接写为纯白色（RGB 均为 255），掩膜外像素保持不变。
 - 只允许保存 PNG / TIFF，避免 JPEG 有损压缩破坏纯白像素；批处理统一输出 PNG。
 
 ## 使用
 
 1. Windows 启动 `SprocketFixer.exe`；macOS 解压对应架构的 ZIP 后，将 `SprocketFixer.app` 拖入“应用程序”文件夹。
 2. 点击“打开图片”，选择已经去色罩的翻拍照片。
-3. 检查自动检测框。必要时切换到“加孔 / 删孔”手动修正；自动和手动齿孔均使用相同的固定尺寸。
+3. 检查自动检测框。必要时切换到“加孔 / 删孔”手动修正。
 4. 勾选“预览白孔”检查填充效果。
 5. 点击“保存结果”，选择 PNG 或 TIFF。
 
 ## 重要说明
 
-当黑色齿孔与黑色片基在像素亮度、颜色和纹理上完全一致时，单张图像本身不包含足够信息让算法仅凭图像内容区分二者。本程序会利用圆角矩形形态、两排对应关系、按扫描图长边比例计算的统一尺寸和固定周期进行自动检测；竖幅照片会先旋转到统一坐标系处理，再映射回原图。如果自动检测不到或检测不完整，请使用手动加孔/删孔修正。不同相机、胶片规格、裁切范围和翻拍角度仍需要真实样片验证。
+尺寸比例是识别先验，不是凭空生成齿孔位置的依据。程序必须先在原图中找到齿孔候选，再用尺寸、两排对应关系和周期规律进行校验；未识别到的位置不会自动补造。若自动检测不到或检测不完整，请使用手动加孔/删孔修正。
 
 程序只把掩膜覆盖的区域改成纯白，其他像素保持原样。为保证保存后的纯白像素，软件不提供 JPEG 输出，只支持 PNG 和 TIFF。
 
 ## 从源码构建
 
-需要 Windows、Python 3.11 和可用的 Tkinter：
+需要 Python 3.11 和可用的 Tkinter：
 
-```bat
-build.bat
+```bash
+python scripts/generate_icon.py
+pyinstaller --noconfirm --clean --onefile --windowed --name SprocketFixer --icon assets/SprocketFixer.ico --collect-all cv2 --collect-all PIL --hidden-import=tkinter --hidden-import=tkinter.ttk --hidden-import=tkinter.filedialog --hidden-import=tkinter.messagebox main.py
 ```
-
-生成文件位于 `dist\\SprocketFixer.exe`。
 
 ## GitHub Actions
 
-推送到 `main` 后会自动构建以下版本：
+推送到 `main` 后会先运行算法回归测试；测试通过后才构建：
 
 - Windows x64：`SprocketFixer-Windows-x64`
 - macOS Apple Silicon（M 系列）：`SprocketFixer-macOS-arm64`
 - macOS Intel：`SprocketFixer-macOS-x86_64`
 
-在仓库的 Actions 页面打开最新一次成功运行，在 Artifacts 区域下载对应 ZIP。macOS 版本目前未进行 Apple Developer ID 签名和公证；首次打开时，如果 Gatekeeper 拦截，请在 Finder 中右键应用选择“打开”，并在系统提示中再次确认。
-
-
-## 构建状态
-
-每次更新 `main` 分支都会触发 Windows x64、macOS arm64 和 macOS x86_64 自动构建。
+打开仓库 Actions 页面，在最新一次成功运行的 Artifacts 区域下载对应版本。macOS 版本目前未进行 Apple Developer ID 签名和公证；首次打开时，如果 Gatekeeper 拦截，请在 Finder 中右键应用选择“打开”，并在系统提示中再次确认。
