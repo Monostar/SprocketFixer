@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 胶片齿孔修复工具
-流程：反相找孔 -> 生成白色掩膜 -> 贴回原图
+流程：照片/胶片方向定位 -> 双排齿孔定位 -> 固定比例掩膜 -> 纯白填充
 """
 import os
 import sys
@@ -187,123 +187,136 @@ def _fit_regular_sequence(points, pitch_min, pitch_max, tolerance):
     return grid, float(pitch), keys, residual
 
 
-def _detect_horizontal_film(img_bgr, bounds):
-    """统一在横向胶片坐标中检测上下两排齿孔。"""
+def _detect_horizontal_film(img_bgr, bounds=None):
+    """
+    在统一的横向胶片坐标中检测上下两排齿孔。
+    齿孔尺寸由扫描图长边比例决定；反差边缘模板只负责定位中心。
+    """
     h, w = img_bgr.shape[:2]
-    x0, y0, x1, y1 = bounds
-    photo_w, photo_h = x1 - x0, y1 - y0
-    # 齿孔像素尺寸由整张扫描图的分辨率决定，不再随照片主体长宽变化。
-    # 这可避免竖幅照片因主体短边较长而把模板估得过大。
-    scan_short_side = min(h, w)
-    base_w = max(24, int(round(scan_short_side * 0.039)))
-    base_h = max(30, int(round(scan_short_side * 0.050)))
+    long_edge = float(max(h, w))
+    standard_w = max(12, int(round(long_edge * 0.0527)))
+    standard_h = max(12, int(round(long_edge * 0.0732)))
+
+    # 只在照片主体外侧的胶片边缘带搜索；边界不可靠时使用固定安全区域。
+    top_end = int(h * 0.16)
+    bottom_start = int(h * 0.78)
+    if bounds is not None:
+        _, by0, _, by1 = bounds
+        photo_h = max(1, by1 - by0)
+        if by0 > h * 0.08:
+            top_end = min(top_end, int(by0 + photo_h * 0.04))
+        if by1 < h * 0.92:
+            bottom_start = max(bottom_start, int(by1 - photo_h * 0.04))
 
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     enhanced = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8)).apply(gray)
     edge = cv2.Canny(enhanced, 10, 30)
-
-    top_start, top_end = 0, min(h, y0 + int(photo_h * 0.04))
-    bot_start, bot_end = max(0, y1 - int(photo_h * 0.04)), h
     best = None
 
-    # 在有限的标准尺寸容差内搜索；同一张图只允许一套统一尺寸
-    for scale_step in range(-5, 6):
-        scale = 1.0 + scale_step * 0.03
-        tw = max(20, int(round(base_w * scale)))
-        th = max(24, int(round(base_h * scale)))
-        radius = int(round(min(tw, th) * 0.25))
-        thickness = max(1, int(round(min(tw, th) * 0.018)))
-        template = _rounded_rect_ring(tw, th, radius, thickness)
-
-        top = _template_peaks(edge, template, top_start, top_end,
-                              min_score=0.085, min_separation=int(w * 0.045))
-        bottom = _template_peaks(edge, template, bot_start, bot_end,
-                                 min_score=0.085, min_separation=int(w * 0.045))
+    # 检测模板只允许小幅缩放；最终填白尺寸始终使用标准比例。
+    for scale_step in range(-4, 5):
+        scale = 1.0 + scale_step * 0.02
+        tw = max(12, int(round(standard_w * scale)))
+        th = max(12, int(round(standard_h * scale)))
+        template = _rounded_rect_ring(
+            tw, th, int(round(min(tw, th) * 0.25)),
+            max(1, int(round(min(tw, th) * 0.018)))
+        )
+        top = _template_peaks(
+            edge, template, 0, top_end,
+            min_score=0.085, min_separation=int(w * 0.045)
+        )
+        bottom = _template_peaks(
+            edge, template, bottom_start, h,
+            min_score=0.085, min_separation=int(w * 0.045)
+        )
         if len(top) < 4 or len(bottom) < 4:
             continue
 
-        # 上下两排必须在同一横向位置对应，且匹配分数均达标
         pairs = []
         used_bottom = set()
-        align_tol = max(8.0, w * 0.025)
+        align_tol = max(8.0, standard_w * 0.35)
         for a in top:
-            options = [(abs(a[1] - b[1]), j, b)
-                       for j, b in enumerate(bottom) if j not in used_bottom]
+            options = [
+                (abs(a[1] - b[1]), j, b)
+                for j, b in enumerate(bottom) if j not in used_bottom
+            ]
             if not options:
                 continue
             distance, j, b = min(options, key=lambda item: item[0])
             if distance <= align_tol:
                 used_bottom.add(j)
-                pairs.append(((a[0] + b[0]) / 2.0,
-                              (a[1] + b[1]) / 2.0, a[2], b[2]))
-
+                pairs.append((
+                    (a[0] + b[0]) / 2.0,
+                    (a[1] + b[1]) / 2.0,
+                    a[2], b[2]
+                ))
         if len(pairs) < 4:
             continue
-        pairs.sort(key=lambda p: p[1])
-        pair_points = [(p[0], p[1], 0) for p in pairs]
+
+        pairs.sort(key=lambda item: item[1])
         fitted = _fit_regular_sequence(
-            pair_points, pitch_min=tw * 2.8, pitch_max=tw * 3.8,
+            pairs,
+            pitch_min=standard_w * 1.8,
+            pitch_max=standard_w * 2.8,
             tolerance=0.10
         )
         if fitted is None:
             continue
         grid, pitch, keys, residual = fitted
-        # 至少四个真实的上下对应孔位，间距拟合误差必须严格受限
         if len(keys) < 4 or residual > 0.075:
             continue
-        avg_score = float(np.mean([pairs[k][0] for k in range(len(pairs))]))
-        score = len(keys) * 10.0 + avg_score * 5.0 - residual * 20.0
+
+        average_score = float(np.mean([p[0] for p in pairs]))
+        score = len(keys) * 10.0 + average_score * 5.0 - residual * 20.0
         if best is None or score > best[0]:
-            best = (score, tw, th, grid, pairs, residual)
+            best = (score, grid, pairs, residual, pitch)
 
     if best is None:
         return []
-    _, tw, th, grid, pairs, residual = best
 
-    # 以两排所有有效候选的中位数确定各自中心线
-    top_y = float(np.median([p[2] for p in pairs]))
-    bottom_y = float(np.median([p[3] for p in pairs]))
-    # 模板利用明暗反差定位齿孔轮廓；填白时只略微越过轮廓，清除残留边线。
-    # 将原先 12% 的扩张收窄到 4%，避免侵入周围片基；所有齿孔仍使用统一尺寸。
-    fill_w = tw * 1.04
-    fill_h = th * 1.04
+    _, grid, pairs, residual, pitch = best
+
+    # 上下两排分别拟合中心线，允许轻微倾斜，不强行压成水平直线。
+    xs = np.asarray([p[1] for p in pairs], dtype=np.float32)
+    top_ys = np.asarray([p[2] for p in pairs], dtype=np.float32)
+    bottom_ys = np.asarray([p[3] for p in pairs], dtype=np.float32)
+    top_line = np.polyfit(xs, top_ys, 1)
+    bottom_line = np.polyfit(xs, bottom_ys, 1)
+
+    # 最终填白框不扩大、不缩小，完全由长边比例决定。
     boxes = []
     for center_x in grid:
-        boxes.append([center_x - fill_w / 2.0, top_y - fill_h / 2.0,
-                      fill_w, fill_h])
-        boxes.append([center_x - fill_w / 2.0, bottom_y - fill_h / 2.0,
-                      fill_w, fill_h])
+        top_y = float(np.polyval(top_line, center_x))
+        bottom_y = float(np.polyval(bottom_line, center_x))
+        boxes.append([
+            center_x - standard_w / 2.0, top_y - standard_h / 2.0,
+            float(standard_w), float(standard_h)
+        ])
+        boxes.append([
+            center_x - standard_w / 2.0, bottom_y - standard_h / 2.0,
+            float(standard_w), float(standard_h)
+        ])
     return boxes
-
 
 def detect_holes(img_bgr, ksize=41, thr=0, rect_ratio=0.28):
     """
-    标准齿孔检测：
-    1) 定位照片主体；
-    2) 自动判断横幅/竖幅胶片方向；
-    3) 用统一圆角矩形模板匹配；
-    4) 要求两排尺寸、位置、周期互相验证。
-    不满足硬性约束时返回空结果，不冒险填白。
+    统一检测横幅和竖幅底片。
+    先检查照片主体，再按扫描图方向统一坐标，只在胶片两端的边缘带检测。
+    齿孔尺寸由扫描图长边比例固定，反差边缘只辅助定位。
     """
     bounds = find_photo_bounds(img_bgr)
     if bounds is None:
         return []
 
     h, w = img_bgr.shape[:2]
-    x0, y0, x1, y1 = bounds
-    if (x1 - x0) >= (y1 - y0):
+    if w >= h:
         return _detect_horizontal_film(img_bgr, bounds)
 
-    # 竖幅：顺时针旋转到统一横向坐标，检测后再映射回原图
     rotated = cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE)
-    rh, rw = rotated.shape[:2]
-    rotated_bounds = (h - y1, x0, h - y0, x1)
-    rotated_boxes = _detect_horizontal_film(rotated, rotated_bounds)
-    boxes = []
-    for x, y, bw, bh in rotated_boxes:
-        boxes.append([y, h - (x + bw), bh, bw])
-    return boxes
-
+    rotated_bounds = find_photo_bounds(rotated)
+    boxes = _detect_horizontal_film(rotated, rotated_bounds)
+    return [[y, h - (x + bw), bh, bw] for x, y, bw, bh in boxes]
 
 # ---------------- 按排 + 等间距补全 ----------------
 def complete_grid(boxes, shape, tol=0.45):
@@ -414,15 +427,10 @@ class App:
             lbl.grid(row=row, column=col * 3 + 2, sticky="w")
             return var, lbl
 
-        self.var_k, self.lbl_k = make_slider(
-            par, 0, 0, "检测核大小", 11, 151, 41, self.on_detect_param)
-        self.var_thr, self.lbl_thr = make_slider(
-            par, 1, 0, "阈值(0=自动)", 0, 120, 0, self.on_detect_param,
-            fmt=lambda v: "自动" if int(v) <= 0 else str(int(v)))
         self.var_pad, self.lbl_pad = make_slider(
-            par, 0, 1, "扩边 pad", -3, 3, 0, self.on_display_param)
+            par, 0, 0, "扩边 pad", -3, 3, 0, self.on_display_param)
         self.var_radius, self.lbl_radius = make_slider(
-            par, 2, 0, "圆角比例", 0, 0.5, 0.25, self.on_display_param,
+            par, 0, 1, "圆角比例", 0, 0.5, 0.25, self.on_display_param,
             fmt=lambda v: f"{v:.2f}")
 
         self.status_var = tk.StringVar(value="就绪：请先打开一张已去色罩的翻拍图")
@@ -430,12 +438,6 @@ class App:
                  fg="#cccccc", anchor="w", padx=8).pack(fill="x")
 
     # ---- 参数变化 ----
-    def on_detect_param(self, *_):
-        self.lbl_k.config(text=str(int(self.var_k.get())))
-        v = int(self.var_thr.get())
-        self.lbl_thr.config(text="自动" if v <= 0 else str(v))
-        self._schedule(self.redetect)
-
     def on_display_param(self, *_):
         self.lbl_pad.config(text=str(int(self.var_pad.get())))
         self.lbl_radius.config(text=f"{self.var_radius.get():.2f}")
@@ -467,15 +469,21 @@ class App:
             return
         self.path = path
         self.img = img
+        image_h, image_w = img.shape[:2]
+        long_edge = float(max(image_h, image_w))
+        if image_h > image_w:
+            self.def_w = long_edge * 0.0732
+            self.def_h = long_edge * 0.0527
+        else:
+            self.def_w = long_edge * 0.0527
+            self.def_h = long_edge * 0.0732
         self.boxes = []
         self.redetect()
 
     def redetect(self):
         if self.img is None:
             return
-        ksize = int(self.var_k.get())
-        thr = int(self.var_thr.get())
-        raw = detect_holes(self.img, ksize=ksize, thr=thr)
+        raw = detect_holes(self.img)
         self.boxes = complete_grid(raw, self.img.shape)
 
         if self.boxes:
@@ -551,10 +559,10 @@ class App:
         if not self.boxes:
             messagebox.showinfo(APP_NAME, "没有可用的齿孔，请先检测或手动加孔")
             return
-        default = os.path.splitext(os.path.basename(self.path))[0] + "_holes.jpg"
+        default = os.path.splitext(os.path.basename(self.path))[0] + "_holes.png"
         out_path = filedialog.asksaveasfilename(
-            defaultextension=".jpg", initialfile=default,
-            filetypes=[("JPEG", "*.jpg"), ("PNG", "*.png"), ("TIFF", "*.tif")])
+            defaultextension=".png", initialfile=default,
+            filetypes=[("PNG", "*.png"), ("TIFF", "*.tif"), ("JPEG", "*.jpg")])
         if not out_path:
             return
         mask = build_mask(self.img.shape, self.boxes,
@@ -585,7 +593,8 @@ def batch_mode(files):
         mask = build_mask(img.shape, boxes, pad=0, radius=0.25)
         out = apply_white(img, mask)
         base, ext = os.path.splitext(f)
-        if imwrite_u(base + "_holes" + ext, out):
+        # PNG 无损保存，避免 JPEG 压缩破坏纯白齿孔像素。
+        if imwrite_u(base + "_holes.png", out):
             ok += 1
         else:
             fail.append(f)
