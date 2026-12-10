@@ -533,6 +533,7 @@ class App:
         self.photo = None
         self.reference_img = None
         self.reference_path = None
+        self.reference_mask = None
         self.def_w, self.def_h = 40.0, 28.0
         self._job = None
 
@@ -591,7 +592,7 @@ class App:
         tk.Label(side, textvariable=self.reference_var, bg="#292929",
                  fg="#cccccc", wraplength=175, justify="left",
                  font=("Arial", 9)).pack(anchor="w", padx=12, pady=(8, 12))
-        tk.Label(side, text="参考照片无需去色罩。程序先定位照片范围，再识别白色齿孔，并按照片范围比例映射；不匹配画面内容。",
+        tk.Label(side, text="直接复制参考照片中的白色齿孔像素，原样覆盖到当前照片相同位置。不计算中心点、不做比例或透视映射；两张图尺寸必须一致。",
                  bg="#292929", fg="#999999", wraplength=175,
                  justify="left", font=("Arial", 9)).pack(
                      anchor="w", padx=12, pady=4)
@@ -665,6 +666,7 @@ class App:
     def clear_reference_photo(self):
         self.reference_img = None
         self.reference_path = None
+        self.reference_mask = None
         self.reference_var.set("尚未添加参考照片")
         self.status_var.set("已移除辅助照片；当前齿孔框保持不变")
 
@@ -688,6 +690,7 @@ class App:
         self.img = img
         self.reference_img = None
         self.reference_path = None
+        self.reference_mask = None
         if hasattr(self, "reference_var"):
             self.reference_var.set("尚未添加参考照片")
         image_h, image_w = img.shape[:2]
@@ -731,8 +734,8 @@ class App:
 
         base = self.img
         if self.var_preview.get() and self.boxes:
-            mask = build_mask(self.img.shape, self.boxes,
-                              pad=0, radius=0.25)
+            mask = (self.reference_mask if self.reference_mask is not None
+                    else build_mask(self.img.shape, self.boxes, pad=0, radius=0.25))
             base = apply_white(self.img, mask)
 
         disp = cv2.resize(base, (dw, dh), interpolation=cv2.INTER_AREA)
@@ -793,8 +796,8 @@ class App:
         if os.path.splitext(out_path)[1].lower() in (".jpg", ".jpeg"):
             messagebox.showwarning(APP_NAME, "JPEG 是有损格式，无法保证齿孔保存后仍为纯白。请使用 PNG 或 TIFF。")
             return
-        mask = build_mask(self.img.shape, self.boxes,
-                          pad=0, radius=0.25)
+        mask = (self.reference_mask if self.reference_mask is not None
+                else build_mask(self.img.shape, self.boxes, pad=0, radius=0.25))
         out = apply_white(self.img, mask)
         if imwrite_u(out_path, out):
             self.status_var.set(f"已保存：{out_path}")
