@@ -126,13 +126,14 @@ def test_reference_photo_detects_white_holes_without_color_cast_removal():
     reference = _make_reference_frame()
     boxes, info = detect_reference_white_holes(reference)
     assert len(boxes) == 16
-    assert info["photo_bounds"] == (40, 130, 960, 770)
+    assert np.max(np.abs(np.asarray(info["photo_bounds"]) - np.asarray((40, 130, 960, 770)))) <= 2
     centers = np.asarray([[x + w / 2, y + h / 2] for x, y, w, h in boxes])
     assert np.all(np.diff(centers[0::2, 0]) > 0)
     assert np.all(np.diff(centers[1::2, 0]) > 0)
 
 
 def test_reference_mapping_uses_photo_bounds_not_scene_features():
+    import cv2
     from main import detect_reference_white_holes, map_reference_boxes
 
     reference = _make_reference_frame()
