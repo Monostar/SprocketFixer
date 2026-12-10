@@ -357,6 +357,15 @@ def _periodic_component_row(points, pitch_min, pitch_max):
     return sorted(inliers, key=lambda item: item[1])
 
 
+def _standard_hole_size(shape):
+    """按胶片方向返回齿孔尺寸；长边沿胶片长边方向。"""
+    h, w = shape[:2]
+    long_edge = float(max(h, w))
+    long_side = max(12, int(round(long_edge * 0.0732)))
+    short_side = max(12, int(round(long_edge * 0.0527)))
+    return (long_side, short_side) if w >= h else (short_side, long_side)
+
+
 def _detect_horizontal_film(img_bgr, bounds=None):
     """
     利用这类翻拍图中真实齿孔留下的微弱边缘亮痕：
@@ -366,10 +375,8 @@ def _detect_horizontal_film(img_bgr, bounds=None):
     - 横向节距只用于验证实际候选，不插值、不补造任何孔位。
     """
     h, w = img_bgr.shape[:2]
-    long_edge = float(max(h, w))
     # 横向胶片：孔的长轴沿 x 方向。
-    standard_w = max(12, int(round(long_edge * 0.0732)))
-    standard_h = max(12, int(round(long_edge * 0.0527)))
+    standard_w, standard_h = _standard_hole_size(img_bgr.shape)
     if bounds is None:
         return []
     _, photo_top, _, photo_bottom = bounds
@@ -631,14 +638,7 @@ class App:
             return
         self.path = path
         self.img = img
-        image_h, image_w = img.shape[:2]
-        long_edge = float(max(image_h, image_w))
-        if image_h > image_w:
-            self.def_w = long_edge * 0.0732
-            self.def_h = long_edge * 0.0527
-        else:
-            self.def_w = long_edge * 0.0527
-            self.def_h = long_edge * 0.0732
+        self.def_w, self.def_h = _standard_hole_size(img.shape)
         self.boxes = []
         self.history = []
         self.redetect()
