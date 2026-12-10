@@ -10,7 +10,6 @@ before replacing the output. No resizing or palette conversion is performed.
 import os
 import shutil
 import struct
-import zlib
 from PIL import Image
 
 
@@ -92,7 +91,7 @@ def compress_image(source_path, output_path):
             image.load()
             original_pixels = image.copy()
             save_kwargs = {"format": "PNG", "optimize": True, "compress_level": 9}
-            for key in ("icc_profile", "exif", "dpi"):
+            for key in ("icc_profile", "exif", "dpi", "transparency"):
                 if key in image.info:
                     save_kwargs[key] = image.info[key]
             image.save(output_path, **save_kwargs)
