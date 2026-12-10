@@ -5,6 +5,7 @@
 """
 import os
 import sys
+import platform
 import numpy as np
 import cv2
 from PIL import Image, ImageTk
@@ -12,7 +13,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "SprocketFixer"
-CANVAS_W, CANVAS_H = 960, 640
+CANVAS_W, CANVAS_H = 1040, 680
 
 
 # ---------------- 文件读写（兼容中文路径） ----------------
@@ -360,9 +361,10 @@ def apply_white(img_bgr, mask, color=255):
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("胶片齿孔修复工具")
-        root.configure(bg="#202020")
-        root.resizable(False, False)
+        root.title("SprocketFixer")
+        root.configure(bg="#F5F5F7")
+        root.geometry("1160x850")
+        root.minsize(980, 720)
 
         self.img = None
         self.path = None
@@ -374,72 +376,91 @@ class App:
         self.def_w, self.def_h = 40.0, 28.0
         self._job = None
 
+        self._setup_style()
         self._build_ui()
+
+    def _setup_style(self):
+        style = ttk.Style(self.root)
+        available = style.theme_names()
+        # macOS 使用系统 Aqua 控件；其他平台使用 clam 并统一配色。
+        preferred = "aqua" if platform.system() == "Darwin" and "aqua" in available else "clam"
+        try:
+            style.theme_use(preferred)
+        except tk.TclError:
+            pass
+        style.configure("App.TFrame", background="#F5F5F7")
+        style.configure("Card.TFrame", background="#FFFFFF")
+        style.configure("Title.TLabel", background="#F5F5F7", foreground="#1D1D1F",
+                        font=("SF Pro Display", 22, "bold"))
+        style.configure("Subtitle.TLabel", background="#F5F5F7", foreground="#86868B",
+                        font=("SF Pro Text", 10))
+        style.configure("Section.TLabel", background="#FFFFFF", foreground="#1D1D1F",
+                        font=("SF Pro Text", 10, "bold"))
+        style.configure("Status.TLabel", background="#FFFFFF", foreground="#6E6E73",
+                        font=("SF Pro Text", 10))
+        style.configure("Primary.TButton", font=("SF Pro Text", 10, "bold"),
+                        padding=(16, 9), background="#007AFF", foreground="#FFFFFF")
+        style.map("Primary.TButton",
+                  background=[("active", "#0066D6"), ("disabled", "#AABED6")],
+                  foreground=[("disabled", "#F5F5F7")])
+        style.configure("Secondary.TButton", font=("SF Pro Text", 10),
+                        padding=(13, 9), background="#E8E8ED", foreground="#1D1D1F")
+        style.map("Secondary.TButton", background=[("active", "#DADAE0")])
+        style.configure("Tool.TButton", font=("SF Pro Text", 9),
+                        padding=(10, 7), background="#F5F5F7", foreground="#1D1D1F")
+        style.map("Tool.TButton", background=[("active", "#E5E5EA")])
+        style.configure("TCheckbutton", background="#FFFFFF", foreground="#424245",
+                        font=("SF Pro Text", 9))
+        style.configure("TRadiobutton", background="#FFFFFF", foreground="#424245",
+                        font=("SF Pro Text", 9))
 
     # ---- UI ----
     def _build_ui(self):
-        top = tk.Frame(self.root, bg="#202020")
-        top.pack(fill="x", padx=8, pady=6)
+        shell = ttk.Frame(self.root, style="App.TFrame", padding=(24, 20, 24, 18))
+        shell.pack(fill="both", expand=True)
 
-        tk.Button(top, text="打开图片", command=self.open_image,
-                  width=10).pack(side="left", padx=3)
-        tk.Button(top, text="重新检测", command=self.redetect,
-                  width=10).pack(side="left", padx=3)
-        tk.Button(top, text="保存结果", command=self.save,
-                  width=10).pack(side="left", padx=3)
-        tk.Button(top, text="批量处理", command=self.batch_process,
-                  width=10).pack(side="left", padx=3)
+        header = ttk.Frame(shell, style="App.TFrame")
+        header.pack(fill="x", pady=(0, 16))
+        heading = ttk.Frame(header, style="App.TFrame")
+        heading.pack(side="left", fill="x", expand=True)
+        ttk.Label(heading, text="SprocketFixer", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(heading, text="胶片齿孔识别与修复", style="Subtitle.TLabel").pack(anchor="w", pady=(3, 0))
+        ttk.Button(header, text="选择照片", style="Primary.TButton",
+                   command=self.open_image).pack(side="right", padx=(8, 0))
+
+        toolbar = ttk.Frame(shell, style="Card.TFrame", padding=(14, 10))
+        toolbar.pack(fill="x", pady=(0, 12))
+        ttk.Button(toolbar, text="重新检测", style="Tool.TButton",
+                   command=self.redetect).pack(side="left", padx=(0, 7))
+        ttk.Button(toolbar, text="保存结果", style="Tool.TButton",
+                   command=self.save).pack(side="left", padx=(0, 14))
 
         self.var_preview = tk.BooleanVar(value=False)
-        tk.Checkbutton(top, text="预览白孔", variable=self.var_preview,
-                       command=self.refresh, bg="#202020", fg="white",
-                       selectcolor="#404040",
-                       activebackground="#202020",
-                       activeforeground="white").pack(side="left", padx=10)
+        ttk.Checkbutton(toolbar, text="预览修复效果", variable=self.var_preview,
+                        command=self.refresh).pack(side="left", padx=(0, 18))
 
-        tk.Label(top, text="模式:", bg="#202020", fg="white").pack(side="left", padx=(20, 2))
+        ttk.Label(toolbar, text="编辑工具", style="Section.TLabel").pack(side="left", padx=(0, 8))
         self.mode = tk.StringVar(value="view")
-        for txt, val in (("浏览", "view"), ("加孔", "add"), ("删孔", "del")):
-            tk.Radiobutton(top, text=txt, value=val, variable=self.mode,
-                           bg="#202020", fg="white", selectcolor="#404040",
-                           activebackground="#202020",
-                           activeforeground="white").pack(side="left")
+        for txt, val in (("浏览", "view"), ("添加齿孔", "add"), ("删除齿孔", "del")):
+            ttk.Radiobutton(toolbar, text=txt, value=val, variable=self.mode).pack(side="left", padx=5)
 
-        self.canvas = tk.Canvas(self.root, width=CANVAS_W, height=CANVAS_H,
-                                bg="#111111", highlightthickness=0)
-        self.canvas.pack(padx=8, pady=4)
+        workspace = ttk.Frame(shell, style="Card.TFrame", padding=10)
+        workspace.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(workspace, width=CANVAS_W, height=CANVAS_H,
+                                bg="#ECECF0", highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Button-1>", self.on_canvas_click)
+        self.canvas.bind("<Configure>", self._on_canvas_resize)
 
-        # 齿孔尺寸与圆角由胶片长边比例固定，不提供改变填白几何尺寸的滑块。
-        # 预览与保存共用同一套固定掩膜参数，避免显示和导出结果不一致。
+        footer = ttk.Frame(shell, style="Card.TFrame", padding=(14, 10))
+        footer.pack(fill="x", pady=(12, 0))
+        self.status_var = tk.StringVar(value="准备就绪 · 选择一张照片开始，或在文件选择窗口中多选进行批量处理")
+        ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel",
+                  anchor="w").pack(fill="x")
 
-        self.status_var = tk.StringVar(value="就绪：请先打开一张已去色罩的翻拍图")
-        tk.Label(self.root, textvariable=self.status_var, bg="#181818",
-                 fg="#cccccc", anchor="w", padx=8).pack(fill="x")
-
-    # ---- 批量处理 ----
-    def batch_process(self):
-        paths = filedialog.askopenfilenames(
-            title="选择要批量处理的照片",
-            filetypes=[("图片", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp"),
-                       ("所有文件", "*.*")])
-        if not paths:
-            return
-        output_dir = filedialog.askdirectory(title="选择批量处理结果保存文件夹")
-        if not output_dir:
-            return
-
-        self.status_var.set(f"正在批量处理 {len(paths)} 张照片，请稍候…")
-        self.root.update_idletasks()
-        ok, failed = process_batch(paths, output_dir)
-        summary = f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张。\\n结果保存位置：{output_dir}"
-        if failed:
-            summary += "\\n\\n未成功处理的文件（可能未检测到足够的真实齿孔，或读写失败）：\\n"
-            summary += "\\n".join(os.path.basename(p) for p in failed[:15])
-            if len(failed) > 15:
-                summary += f"\\n另有 {len(failed) - 15} 个文件未列出。"
-        self.status_var.set(f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张")
-        messagebox.showinfo(APP_NAME, summary)
+    def _on_canvas_resize(self, _event=None):
+        if self.img is not None:
+            self.refresh()
 
     # ---- 坐标映射 ----
     def _to_image(self, cx, cy):
@@ -447,12 +468,33 @@ class App:
 
     # ---- 打开 / 检测 ----
     def open_image(self):
-        path = filedialog.askopenfilename(
-            title="选择已去色罩的翻拍图",
+        paths = filedialog.askopenfilenames(
+            title="选择照片（可按住 Command 多选）",
             filetypes=[("图片", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp"),
                        ("所有文件", "*.*")])
-        if not path:
+        if not paths:
             return
+
+        # 单张照片进入交互式预览；多张照片直接进入批量处理流程。
+        if len(paths) > 1:
+            output_dir = filedialog.askdirectory(title=f"为 {len(paths)} 张照片选择结果保存位置")
+            if not output_dir:
+                self.status_var.set(f"已选择 {len(paths)} 张照片，已取消批量处理")
+                return
+            self.status_var.set(f"正在逐张识别并处理 {len(paths)} 张照片…")
+            self.root.update_idletasks()
+            ok, failed = process_batch(paths, output_dir)
+            summary = f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张。\\n结果保存位置：{output_dir}"
+            if failed:
+                summary += "\\n\\n未成功处理的文件：\\n"
+                summary += "\\n".join(os.path.basename(p) for p in failed[:15])
+                if len(failed) > 15:
+                    summary += f"\\n另有 {len(failed) - 15} 个文件未列出。"
+            self.status_var.set(f"批量处理完成 · 成功 {ok} 张 · 失败 {len(failed)} 张")
+            messagebox.showinfo(APP_NAME, summary)
+            return
+
+        path = paths[0]
         img = imread_u(path)
         if img is None:
             messagebox.showerror(APP_NAME, "无法读取该图片")
@@ -493,10 +535,12 @@ class App:
         if self.img is None:
             return
         h, w = self.img.shape[:2]
-        self.scale = min(CANVAS_W / float(w), CANVAS_H / float(h))
+        canvas_w = max(1, self.canvas.winfo_width())
+        canvas_h = max(1, self.canvas.winfo_height())
+        self.scale = min(canvas_w / float(w), canvas_h / float(h))
         dw, dh = int(w * self.scale), int(h * self.scale)
-        self.off_x = (CANVAS_W - dw) // 2
-        self.off_y = (CANVAS_H - dh) // 2
+        self.off_x = (canvas_w - dw) // 2
+        self.off_y = (canvas_h - dh) // 2
 
         base = self.img
         if self.var_preview.get() and self.boxes:
