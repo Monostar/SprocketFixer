@@ -646,38 +646,21 @@ class App:
             messagebox.showerror(APP_NAME, "无法读取辅助照片")
             return
 
-        self.status_var.set("正在定位照片范围并识别白色齿孔…")
+        self.status_var.set("正在逐像素复制参考图白色齿孔…")
         self.root.update_idletasks()
-        ref_boxes, detection_info = detect_reference_white_holes(reference)
-        if len(ref_boxes) != 16:
-            messagebox.showwarning(
-                APP_NAME,
-                "参考照片识别未通过：\n" +
-                detection_info.get("reason", "没有找到完整的白色齿孔") +
-                "\n\n参考照片无需去色罩；请确保同一张底片的上下齿孔清晰可见。")
-            self.status_var.set("参考照片识别未通过；当前照片未改变")
-            return
-
-        mapped, info = map_reference_boxes(reference, self.img, ref_boxes)
-        if len(mapped) != 16:
-            messagebox.showwarning(
-                APP_NAME,
-                "无法可靠地将辅助照片映射到当前照片：\n" +
-                info.get("reason", "几何匹配失败") +
-                "\n\n请确认两张照片是同一张底片，且照片范围完整可见。")
-            self.status_var.set("辅助照片映射失败；当前检测结果未改变")
+        exact_mask, copied_boxes, reason = copy_reference_white_holes(reference, self.img)
+        if exact_mask is None:
+            messagebox.showwarning(APP_NAME, reason)
+            self.status_var.set("参考照片未应用；当前照片未改变")
             return
 
         self.reference_img = reference
         self.reference_path = path
-        self.boxes = mapped
-        arr = np.asarray(mapped, dtype=np.float32)
-        self.def_w = float(np.median(arr[:, 2]))
-        self.def_h = float(np.median(arr[:, 3]))
-        self.reference_var.set(os.path.basename(path) +
-                               f"\n已映射 16 个齿孔（按照片范围映射）")
+        self.reference_mask = exact_mask
+        self.boxes = copied_boxes
+        self.reference_var.set(os.path.basename(path) + "\\n已原位复制 16 个白色齿孔")
         self.refresh()
-        self.status_var.set("辅助识别完成：已按照片范围映射 16 个白色齿孔；请检查绿色中心点和边框，确认后再保存")
+        self.status_var.set("已原样复制参考图的 16 个白色齿孔像素；没有进行位置或尺寸映射，请检查后保存")
 
     def clear_reference_photo(self):
         self.reference_img = None
