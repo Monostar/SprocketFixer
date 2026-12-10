@@ -115,6 +115,50 @@ def _rounded_rect_ring(width, height, radius, thickness):
     return ring
 
 
+
+def _enhance_film_edges(gray):
+    """
+    增强低反差片基上的微弱齿孔信号：
+    CLAHE 拉开局部层次，背景估计消除缓慢亮度漂移，
+    同时保留亮/暗两种极性的局部结构。
+    返回增强灰度图和边缘图；增强图仅用于检测，不参与最终输出。
+    """
+    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
+    sigma = max(9.0, min(gray.shape[:2]) * 0.025)
+    background = cv2.GaussianBlur(clahe, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    bright = cv2.subtract(clahe, background)
+    dark = cv2.subtract(background, clahe)
+    local_contrast = cv2.max(bright, dark)
+
+    # 将极弱信号拉伸，但以百分位限制极端划痕/高光对动态范围的支配。
+    lo, hi = np.percentile(local_contrast, (1.0, 99.7))
+    if hi <= lo:
+        normalized = clahe
+    else:
+        normalized = np.clip(
+            (local_contrast.astype(np.float32) - lo) * 255.0 / (hi - lo),
+            0, 255
+        ).astype(np.uint8)
+    enhanced = cv2.addWeighted(clahe, 0.35, normalized, 0.65, 0)
+    edges = cv2.Canny(enhanced, 18, 55)
+    return enhanced, edges
+
+
+def _row_is_consistent(points, max_residual):
+    """检查候选中心是否沿一条近似直线排列，排除孤立的纵向错位误检。"""
+    if len(points) < 4:
+        return False
+    xs = np.asarray([p[1] for p in points], dtype=np.float32)
+    ys = np.asarray([p[2] for p in points], dtype=np.float32)
+    if float(np.ptp(xs)) < 1:
+        return False
+    slope, intercept = np.polyfit(xs, ys, 1)
+    residual = np.abs(ys - (slope * xs + intercept))
+    return float(np.median(residual)) <= max_residual and float(
+        np.percentile(residual, 90)
+    ) <= max_residual * 2.0
+
+
 def _template_peaks(edge_map, template, y_start, y_end, min_score=0.085,
                     min_separation=0):
     th, tw = template.shape[:2]
@@ -207,8 +251,7 @@ def _detect_horizontal_film(img_bgr, bounds=None):
             bottom_start = max(bottom_start, int(by1 - photo_h * 0.04))
 
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    enhanced = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8)).apply(gray)
-    edge = cv2.Canny(enhanced, 10, 30)
+    enhanced, edge = _enhance_film_edges(gray)
     best = None
 
     # 检测模板只允许小幅缩放；最终填白尺寸始终使用标准比例。
@@ -229,6 +272,13 @@ def _detect_horizontal_film(img_bgr, bounds=None):
             min_score=0.085, min_separation=int(w * 0.045)
         )
         if len(top) < 4 or len(bottom) < 4:
+            continue
+        # 上下两排必须各自符合胶片边缘的连续走向；不能让单个文字/灰尘候选
+        # 因为横向间距碰巧正确就混入齿孔序列。
+        row_tolerance = max(4.0, standard_h * 0.22)
+        if not _row_is_consistent(top, row_tolerance):
+            continue
+        if not _row_is_consistent(bottom, row_tolerance):
             continue
 
         pairs = []
@@ -369,6 +419,7 @@ class App:
         self.img = None
         self.path = None
         self.boxes = []
+        self.history = []
         self.scale = 1.0
         self.off_x = 0
         self.off_y = 0
@@ -433,7 +484,9 @@ class App:
         ttk.Button(toolbar, text="重新检测", style="Tool.TButton",
                    command=self.redetect).pack(side="left", padx=(0, 7))
         ttk.Button(toolbar, text="保存结果", style="Tool.TButton",
-                   command=self.save).pack(side="left", padx=(0, 14))
+                   command=self.save).pack(side="left", padx=(0, 7))
+        ttk.Button(toolbar, text="撤销", style="Tool.TButton",
+                   command=self.undo_edit).pack(side="left", padx=(0, 14))
 
         self.var_preview = tk.BooleanVar(value=False)
         ttk.Checkbutton(toolbar, text="预览修复效果", variable=self.var_preview,
@@ -441,7 +494,7 @@ class App:
 
         ttk.Label(toolbar, text="编辑工具", style="Section.TLabel").pack(side="left", padx=(0, 8))
         self.mode = tk.StringVar(value="view")
-        for txt, val in (("浏览", "view"), ("添加齿孔", "add"), ("删除齿孔", "del")):
+        for txt, val in (("浏览", "view"), ("手动点孔", "add"), ("删除齿孔", "del")):
             ttk.Radiobutton(toolbar, text=txt, value=val, variable=self.mode).pack(side="left", padx=5)
 
         workspace = ttk.Frame(shell, style="Card.TFrame", padding=10)
@@ -451,10 +504,12 @@ class App:
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Button-1>", self.on_canvas_click)
         self.canvas.bind("<Configure>", self._on_canvas_resize)
+        self.root.bind("<Command-z>", lambda _event: self.undo_edit())
+        self.root.bind("<Control-z>", lambda _event: self.undo_edit())
 
         footer = ttk.Frame(shell, style="Card.TFrame", padding=(14, 10))
         footer.pack(fill="x", pady=(12, 0))
-        self.status_var = tk.StringVar(value="准备就绪 · 选择一张照片开始，或在文件选择窗口中多选进行批量处理")
+        self.status_var = tk.StringVar(value="准备就绪 · 可多选照片批量处理；单张照片支持自动识别与手动校正")
         ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel",
                   anchor="w").pack(fill="x")
 
@@ -510,6 +565,7 @@ class App:
             self.def_w = long_edge * 0.0527
             self.def_h = long_edge * 0.0732
         self.boxes = []
+        self.history = []
         self.redetect()
 
     def redetect(self):
@@ -526,7 +582,7 @@ class App:
         self.refresh()
         if len(self.boxes) == 0:
             self.status_var.set(
-                "⚠ 未检测到齿孔（齿孔与片基对比不足）。请切到【加孔】模式手动点击齿孔位置。")
+                "⚠ 自动识别没有达到可信度。可切换【手动点孔】，逐个点击真实齿孔中心；支持撤销。")
         else:
             self.status_var.set(f"实际识别并通过排列校验：{len(self.boxes)} 个齿孔")
 
@@ -566,8 +622,12 @@ class App:
             return
         mode = self.mode.get()
         ix, iy = self._to_image(event.x, event.y)
+        image_h, image_w = self.img.shape[:2]
+        if not (0 <= ix < image_w and 0 <= iy < image_h):
+            return
         if mode == "add":
             w, h = self.def_w, self.def_h
+            self.history.append([b.copy() for b in self.boxes])
             self.boxes.append([ix - w / 2, iy - h / 2, w, h])
             self.status_var.set(f"已添加 1 个孔，当前共 {len(self.boxes)} 个")
             self.refresh()
@@ -580,9 +640,18 @@ class App:
             d = np.hypot(cxs - ix, cys - iy)
             i = int(np.argmin(d))
             if d[i] < max(arr[i, 2], arr[i, 3]) * 1.2:
+                self.history.append([b.copy() for b in self.boxes])
                 self.boxes.pop(i)
                 self.status_var.set(f"已删除 1 个孔，当前共 {len(self.boxes)} 个")
                 self.refresh()
+
+    def undo_edit(self):
+        if not self.history:
+            self.status_var.set("没有可撤销的手动修改")
+            return
+        self.boxes = self.history.pop()
+        self.status_var.set(f"已撤销上一步 · 当前共 {len(self.boxes)} 个齿孔")
+        self.refresh()
 
     # ---- 保存 ----
     def save(self):
