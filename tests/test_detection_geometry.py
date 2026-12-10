@@ -46,43 +46,55 @@ def test_fill_changes_only_masked_pixels():
 
 
 
-def test_contrast_detector_requires_two_rows_of_eight_real_signals():
+def test_row_geometry_checks_linearity_and_uniform_spacing():
+    from main import _validate_row_geometry
+
+    regular = [(0.9, 100.0 + i * 100.0, 200.0 + i * 0.4) for i in range(8)]
+    ok, metrics = _validate_row_geometry(regular, standard_h=150)
+    assert ok
+    assert metrics["spacing_rms"] < 1e-4
+    assert metrics["line_rms"] < 1e-3
+
+    off_line = list(regular)
+    off_line[4] = (0.9, off_line[4][1], 218.0)
+    ok, info = _validate_row_geometry(off_line, standard_h=150)
+    assert not ok
+    assert "直线" in info["reason"]
+
+    uneven = list(regular)
+    uneven[4] = (0.9, 100.0 + 4 * 100.0 + 18.0, 200.0 + 4 * 0.4)
+    ok, info = _validate_row_geometry(uneven, standard_h=150)
+    assert not ok
+    assert "间距" in info["reason"]
+
+
+def test_detector_uses_rectangular_hole_edges_before_geometry_validation():
     import cv2
-    from main import detect_holes
+    from main import detect_holes, _rounded_rect_ring
 
     height, width = 1843, 2048
     image = np.zeros((height, width, 3), dtype=np.uint8)
     rng = np.random.default_rng(17)
-    # 中央照片区域带有纹理，帮助 find_photo_bounds 定位主体边界。
     texture = rng.integers(25, 220, size=(1329, 1928, 3), dtype=np.uint8)
     image[272:1601, 60:1988] = texture
 
-    # 两排各 8 个弱信号：上排蓝紫色微弱痕迹，下排黄绿色微弱痕迹。
+    # 用圆角矩形边缘构造 8×2 个齿孔；中心坐标是已知真值。
+    ring = _rounded_rect_ring(108, 150, 27, 3)
+    expected_top, expected_bottom = [], []
     for i in range(8):
         x = int(round(173 + i * 247.0))
-        cv2.line(image, (x - 2, 194), (x + 2, 197), (48, 38, 62), 1)
-        cv2.line(image, (x - 2, 1603 + (i % 3)), (x + 2, 1606 + (i % 3)),
-                 (65, 70, 35), 1)
-
-    # 上方型号字样、下方条码样式干扰均远离孔轨道。
-    cv2.putText(image, "FUJI 400", (420, 50), cv2.FONT_HERSHEY_SIMPLEX,
-                1.0, (180, 180, 180), 2)
-    for x in range(180, 1900, 35):
-        cv2.rectangle(image, (x, 1700), (x + 8, 1780), (180, 180, 180), -1)
+        for y, row in ((190, expected_top), (1680, expected_bottom)):
+            x0, y0 = x - 54, y - 75
+            patch = image[y0:y0 + 150, x0:x0 + 108]
+            patch[ring > 0] = (245, 245, 245)
+            row.append((x, y))
 
     boxes = detect_holes(image)
     assert len(boxes) == 16
     centers = np.array([[b[0] + b[2] / 2, b[1] + b[3] / 2] for b in boxes])
-    top = centers[0::2]
-    bottom = centers[1::2]
-    assert len(top) == 8 and len(bottom) == 8
-    assert np.all(np.diff(top[:, 0]) > 0)
-    assert np.all(np.diff(bottom[:, 0]) > 0)
-    assert np.std(np.diff(top[:, 0])) < 4.0
-    assert np.std(np.diff(bottom[:, 0])) < 4.0
-    assert np.std(top[:, 1]) < 4.0
-    assert np.std(bottom[:, 1]) < 5.0
-
+    top, bottom = centers[0::2], centers[1::2]
+    assert np.max(np.abs(top - np.asarray(expected_top))) <= 3.0
+    assert np.max(np.abs(bottom - np.asarray(expected_bottom))) <= 3.0
 
 
 def test_reference_mapping_rejects_incomplete_reference_detection():
