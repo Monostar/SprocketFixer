@@ -75,3 +75,40 @@ def test_contrast_enhancement_returns_image_sized_edges():
     assert enhanced.dtype == np.uint8
     assert edges.dtype == np.uint8
     assert np.count_nonzero(edges) > 0
+
+
+
+def test_local_contrast_map_detects_weak_marks_without_template():
+    import cv2
+    from main import _box_contrast_map, _find_row_candidates
+
+    rng = np.random.default_rng(4)
+    source = np.zeros((260, 1000), dtype=np.uint8)
+    expected = [100, 155, 210, 265, 320, 375, 430, 485,
+                540, 595, 650, 705, 760, 815, 870, 925]
+    for x in expected:
+        cv2.rectangle(source, (x - 12, 64), (x + 12, 96), 8, -1)
+    gradient = np.linspace(0, 3, source.shape[1], dtype=np.float32)[None, :]
+    noise = rng.normal(0, 1.2, source.shape).astype(np.float32)
+    source = np.clip(source.astype(np.float32) + gradient + noise, 0, 255).astype(np.uint8)
+
+    score, signed = _box_contrast_map(source, 24, 32)
+    assert score.shape == source.shape
+    assert signed.shape == source.shape
+    candidates = _find_row_candidates(source, 55, 105, 24, 32)
+    candidate_x = [p[1] for p in candidates]
+    matched = sum(any(abs(x - cx) <= 4 for cx in candidate_x) for x in expected)
+    assert matched >= 12
+
+
+def test_contrast_candidates_do_not_depend_on_mark_polarity():
+    import cv2
+    from main import _find_row_candidates
+
+    for polarity in (18, -18):
+        source = np.full((220, 900), 90, dtype=np.uint8)
+        for x in (100, 190, 280, 370, 460, 550, 640, 730, 820):
+            cv2.rectangle(source, (x - 12, 65), (x + 12, 97),
+                          int(np.clip(90 + polarity, 0, 255)), -1)
+        candidates = _find_row_candidates(source, 50, 110, 24, 32)
+        assert len(candidates) >= 6
