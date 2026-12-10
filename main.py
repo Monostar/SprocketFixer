@@ -275,7 +275,7 @@ def _detect_horizontal_film(img_bgr, bounds=None):
     edge = cv2.Canny(enhanced, 10, 30)
     best = None
 
-    # 第一阶段：识别齿孔的矩形边缘，并由模板匹配位置直接得到中心点。
+    # 第一阶段：识别齿孔的矩形边缘，并由模板匹配位置直接得到中心点（保留原始坐标）。
     for scale_step in range(-4, 5):
         scale = 1.0 + scale_step * 0.02
         tw = max(12, int(round(standard_w * scale)))
