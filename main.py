@@ -5,7 +5,6 @@
 """
 import os
 import sys
-import platform
 import numpy as np
 import cv2
 from PIL import Image, ImageTk
@@ -245,108 +244,141 @@ def _fit_regular_sequence(points, pitch_min, pitch_max, tolerance):
     return inlier_points, float(pitch), keys, residual
 
 
+def _box_contrast_map(gray, box_w, box_h):
+    """
+    不使用齿孔模板。计算标准孔框内部与外围片基环带的亮度差，
+    并以局部噪声尺度归一化。返回双极性对比度图。
+    """
+    box_w, box_h = max(8, int(box_w)), max(8, int(box_h))
+    inner = cv2.boxFilter(gray.astype(np.float32), -1, (box_w, box_h),
+                          normalize=True, borderType=cv2.BORDER_REPLICATE)
+    outer_w, outer_h = int(box_w * 1.55), int(box_h * 1.55)
+    outer = cv2.boxFilter(gray.astype(np.float32), -1, (outer_w, outer_h),
+                          normalize=True, borderType=cv2.BORDER_REPLICATE)
+    contrast = np.abs(inner - outer)
+    local_noise = cv2.GaussianBlur(np.abs(gray.astype(np.float32) - outer),
+                                   (0, 0), sigmaX=max(2.0, box_w * 0.12))
+    score = contrast / (local_noise + 2.0)
+    return score, inner - outer
+
+
+def _find_row_candidates(gray, center_min, center_max, box_w, box_h, max_candidates=36):
+    """在靠近照片边界的窄片基带内找局部反差峰，不使用固定矩形模板。"""
+    score, signed = _box_contrast_map(gray, box_w, box_h)
+    y0 = max(box_h // 2, int(center_min))
+    y1 = min(gray.shape[0] - box_h // 2, int(center_max))
+    if y1 <= y0:
+        return []
+    region = score[y0:y1 + 1, :]
+    # 局部峰值抑制，避免同一齿孔产生大量相邻候选。
+    radius_x = max(5, box_w // 3)
+    radius_y = max(5, box_h // 3)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
+                                       (radius_x * 2 + 1, radius_y * 2 + 1))
+    peaks = cv2.dilate(region, kernel)
+    vals = region[(region > 0) & np.isfinite(region)]
+    if vals.size == 0:
+        return []
+    # 采用该片基窄带自身的分布定阈值，避免全图文字/照片控制动态范围。
+    threshold = max(float(np.percentile(vals, 99.0)), 1.35)
+    yy, xx = np.where((region >= peaks - 1e-5) & (region >= threshold))
+    found = []
+    for y, x in zip(yy, xx):
+        found.append((float(score[y + y0, x]), float(x), float(y + y0),
+                      float(signed[y + y0, x])))
+    found.sort(key=lambda p: p[0], reverse=True)
+    selected = []
+    for p in found:
+        if all(np.hypot((p[1] - q[1]) / max(1, box_w),
+                        (p[2] - q[2]) / max(1, box_h)) > 0.72 for q in selected):
+            selected.append(p)
+        if len(selected) >= max_candidates:
+            break
+    return selected
+
+
 def _detect_horizontal_film(img_bgr, bounds=None):
     """
-    在统一的横向胶片坐标中检测上下两排齿孔。
-    齿孔标准尺寸由扫描图长边比例决定；尺寸约束候选匹配，最终中心必须来自原图真实检测。
+    基于真实局部反差的检测：
+    1) 只在照片边界外侧的两条片基带搜索；
+    2) 计算候选孔框与外围片基的双极性亮度差；
+    3) 分别拟合上下排的直线走向与重复节距；
+    4) 上下排独立定位后才配对，不插值、不补造位置。
     """
     h, w = img_bgr.shape[:2]
     long_edge = float(max(h, w))
     standard_w = max(12, int(round(long_edge * 0.0527)))
     standard_h = max(12, int(round(long_edge * 0.0732)))
-
-    # 只在照片主体外侧的胶片边缘带搜索；边界不可靠时使用固定安全区域。
-    top_end = int(h * 0.16)
-    bottom_start = int(h * 0.78)
-    if bounds is not None:
-        _, by0, _, by1 = bounds
-        photo_h = max(1, by1 - by0)
-        if by0 > h * 0.08:
-            top_end = min(top_end, int(by0 + photo_h * 0.04))
-        if by1 < h * 0.92:
-            bottom_start = max(bottom_start, int(by1 - photo_h * 0.04))
-
+    if bounds is None:
+        return []
+    _, by0, _, by1 = bounds
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    enhanced, edge = _enhance_film_edges(gray)
-    best = None
 
-    # 检测模板只允许小幅缩放；最终填白尺寸始终使用标准比例。
-    for scale_step in range(-4, 5):
-        scale = 1.0 + scale_step * 0.02
-        tw = max(12, int(round(standard_w * scale)))
-        th = max(12, int(round(standard_h * scale)))
-        template = _rounded_rect_ring(
-            tw, th, int(round(min(tw, th) * 0.25)),
-            max(1, int(round(min(tw, th) * 0.018)))
-        )
-        top = _template_peaks(
-            edge, template, 0, top_end,
-            min_score=0.085, min_separation=int(w * 0.045)
-        )
-        bottom = _template_peaks(
-            edge, template, bottom_start, h,
-            min_score=0.085, min_separation=int(w * 0.045)
-        )
-        if len(top) < 4 or len(bottom) < 4:
-            continue
-        # 上下两排必须各自符合胶片边缘的连续走向；不能让单个文字/灰尘候选
-        # 因为横向间距碰巧正确就混入齿孔序列。
-        row_tolerance = max(4.0, standard_h * 0.22)
-        top = _filter_row_points(top, row_tolerance)
-        bottom = _filter_row_points(bottom, row_tolerance)
-        if len(top) < 4 or len(bottom) < 4:
-            continue
+    # 背景校正与多尺度增强只用于形成反差证据；最终位置仍来自原图坐标。
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
+    sigma = max(5.0, min(standard_w, standard_h) * 0.22)
+    background = cv2.GaussianBlur(clahe, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    corrected = cv2.addWeighted(clahe, 1.0, background, -1.0, 128)
+    corrected = cv2.normalize(corrected, None, 0, 255, cv2.NORM_MINMAX)
 
-        pairs = []
-        used_bottom = set()
-        align_tol = max(8.0, standard_w * 0.35)
-        for a in top:
-            options = [
-                (abs(a[1] - b[1]), j, b)
-                for j, b in enumerate(bottom) if j not in used_bottom
-            ]
-            if not options:
-                continue
-            distance, j, b = min(options, key=lambda item: item[0])
-            if distance <= align_tol:
-                used_bottom.add(j)
-                # 保留上下排各自的真实中心；平均 X 只用于周期性校验，
-                # 不能把一排的位置强行复制到另一排。
-                pairs.append((
-                    (a[0] + b[0]) / 2.0,
-                    (a[1] + b[1]) / 2.0,
-                    a[1], a[2], b[1], b[2]
-                ))
-        if len(pairs) < 4:
-            continue
-
-        pairs.sort(key=lambda item: item[1])
-        fitted = _fit_regular_sequence(
-            pairs,
-            pitch_min=standard_w * 1.8,
-            pitch_max=standard_w * 2.8,
-            tolerance=0.10
-        )
-        if fitted is None:
-            continue
-        inlier_pairs, pitch, keys, residual = fitted
-        if len(inlier_pairs) < 4 or residual > 0.075:
-            continue
-
-        average_score = float(np.mean([p[0] for p in inlier_pairs]))
-        score = len(inlier_pairs) * 10.0 + average_score * 5.0 - residual * 20.0
-        if best is None or score > best[0]:
-            best = (score, inlier_pairs, residual, pitch)
-
-    if best is None:
+    # 齿孔应贴近照片长边外侧；不把整条印字/条码区域都纳入搜索。
+    half_h = standard_h // 2
+    top_min = max(half_h, by0 - int(standard_h * 1.65))
+    top_max = max(top_min + 1, by0 - 1)
+    bottom_min = min(h - half_h - 1, by1 + 1)
+    bottom_max = min(h - half_h, by1 + int(standard_h * 1.65))
+    top = _find_row_candidates(corrected, top_min, top_max,
+                               standard_w, standard_h)
+    bottom = _find_row_candidates(corrected, bottom_min, bottom_max,
+                                  standard_w, standard_h)
+    if len(top) < 4 or len(bottom) < 4:
         return []
 
-    _, inlier_pairs, residual, pitch = best
+    row_tol = max(5.0, standard_h * 0.20)
+    top = _filter_row_points(top, row_tol)
+    bottom = _filter_row_points(bottom, row_tol)
+    if len(top) < 4 or len(bottom) < 4:
+        return []
 
-    # 位置只取自原图中实际匹配到的上下排齿孔中心。
-    # 固定比例尺寸用于约束检测和生成填充框，不用于推算/补造位置。
-    return _boxes_from_detected_pairs(inlier_pairs, standard_w, standard_h)
+    # 上下排独立拟合节距；只保留真实候选，不凭节距补齐缺失孔。
+    pitch_min, pitch_max = standard_w * 1.8, standard_w * 2.8
+    top_fit = _fit_regular_sequence(top, pitch_min, pitch_max, 0.12)
+    bottom_fit = _fit_regular_sequence(bottom, pitch_min, pitch_max, 0.12)
+    if top_fit is None or bottom_fit is None:
+        return []
+    top_points, top_pitch, _, top_residual = top_fit
+    bottom_points, bottom_pitch, _, bottom_residual = bottom_fit
+    if max(top_residual, bottom_residual) > 0.10:
+        return []
+    if abs(top_pitch - bottom_pitch) > max(4.0, standard_w * 0.08):
+        return []
 
+    # 只配对上下两排实际存在且横向相近的候选。
+    pairs = []
+    used = set()
+    align_tol = max(8.0, standard_w * 0.28)
+    for a in top_points:
+        choices = [(abs(a[1] - b[1]), j, b)
+                   for j, b in enumerate(bottom_points) if j not in used]
+        if not choices:
+            continue
+        distance, j, b = min(choices, key=lambda item: item[0])
+        if distance <= align_tol:
+            used.add(j)
+            pairs.append(((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5,
+                          a[1], a[2], b[1], b[2]))
+    if len(pairs) < 4:
+        return []
+    pairs.sort(key=lambda p: p[1])
+    pair_fit = _fit_regular_sequence(
+        pairs, pitch_min, pitch_max, 0.10
+    )
+    if pair_fit is None:
+        return []
+    inliers, pitch, _, residual = pair_fit
+    if len(inliers) < 4 or residual > 0.08:
+        return []
+    return _boxes_from_detected_pairs(inliers, standard_w, standard_h)
 
 def _boxes_from_detected_pairs(pairs, standard_w, standard_h):
     """将标准尺寸放到真实检测中心；不插值、不补齐任何未检测位置。"""
@@ -427,10 +459,9 @@ def apply_white(img_bgr, mask, color=255):
 class App:
     def __init__(self, root):
         self.root = root
-        root.title("SprocketFixer")
-        root.configure(bg="#F5F5F7")
-        root.geometry("1160x850")
-        root.minsize(980, 720)
+        root.title("胶片齿孔修复工具")
+        root.configure(bg="#202020")
+        root.resizable(False, False)
 
         self.img = None
         self.path = None
@@ -442,96 +473,46 @@ class App:
         self.photo = None
         self.def_w, self.def_h = 40.0, 28.0
         self._job = None
-
-        self._setup_style()
         self._build_ui()
-
-    def _setup_style(self):
-        style = ttk.Style(self.root)
-        available = style.theme_names()
-        # macOS 使用系统 Aqua 控件；其他平台使用 clam 并统一配色。
-        preferred = "aqua" if platform.system() == "Darwin" and "aqua" in available else "clam"
-        try:
-            style.theme_use(preferred)
-        except tk.TclError:
-            pass
-        style.configure("App.TFrame", background="#F5F5F7")
-        style.configure("Card.TFrame", background="#FFFFFF")
-        style.configure("Title.TLabel", background="#F5F5F7", foreground="#1D1D1F",
-                        font=("SF Pro Display", 22, "bold"))
-        style.configure("Subtitle.TLabel", background="#F5F5F7", foreground="#86868B",
-                        font=("SF Pro Text", 10))
-        style.configure("Section.TLabel", background="#FFFFFF", foreground="#1D1D1F",
-                        font=("SF Pro Text", 10, "bold"))
-        style.configure("Status.TLabel", background="#FFFFFF", foreground="#6E6E73",
-                        font=("SF Pro Text", 10))
-        style.configure("Primary.TButton", font=("SF Pro Text", 10, "bold"),
-                        padding=(16, 9), background="#007AFF", foreground="#FFFFFF")
-        style.map("Primary.TButton",
-                  background=[("active", "#0066D6"), ("disabled", "#AABED6")],
-                  foreground=[("disabled", "#F5F5F7")])
-        style.configure("Secondary.TButton", font=("SF Pro Text", 10),
-                        padding=(13, 9), background="#E8E8ED", foreground="#1D1D1F")
-        style.map("Secondary.TButton", background=[("active", "#DADAE0")])
-        style.configure("Tool.TButton", font=("SF Pro Text", 9),
-                        padding=(10, 7), background="#F5F5F7", foreground="#1D1D1F")
-        style.map("Tool.TButton", background=[("active", "#E5E5EA")])
-        style.configure("TCheckbutton", background="#FFFFFF", foreground="#424245",
-                        font=("SF Pro Text", 9))
-        style.configure("TRadiobutton", background="#FFFFFF", foreground="#424245",
-                        font=("SF Pro Text", 9))
 
     # ---- UI ----
     def _build_ui(self):
-        shell = ttk.Frame(self.root, style="App.TFrame", padding=(24, 20, 24, 18))
-        shell.pack(fill="both", expand=True)
+        top = tk.Frame(self.root, bg="#202020")
+        top.pack(fill="x", padx=8, pady=6)
 
-        header = ttk.Frame(shell, style="App.TFrame")
-        header.pack(fill="x", pady=(0, 16))
-        heading = ttk.Frame(header, style="App.TFrame")
-        heading.pack(side="left", fill="x", expand=True)
-        ttk.Label(heading, text="SprocketFixer", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(heading, text="胶片齿孔识别与修复", style="Subtitle.TLabel").pack(anchor="w", pady=(3, 0))
-        ttk.Button(header, text="选择照片", style="Primary.TButton",
-                   command=self.open_image).pack(side="right", padx=(8, 0))
-
-        toolbar = ttk.Frame(shell, style="Card.TFrame", padding=(14, 10))
-        toolbar.pack(fill="x", pady=(0, 12))
-        ttk.Button(toolbar, text="重新检测", style="Tool.TButton",
-                   command=self.redetect).pack(side="left", padx=(0, 7))
-        ttk.Button(toolbar, text="保存结果", style="Tool.TButton",
-                   command=self.save).pack(side="left", padx=(0, 7))
-        ttk.Button(toolbar, text="撤销", style="Tool.TButton",
-                   command=self.undo_edit).pack(side="left", padx=(0, 14))
+        tk.Button(top, text="选择照片（可多选）", command=self.open_image,
+                  width=16).pack(side="left", padx=3)
+        tk.Button(top, text="重新检测", command=self.redetect,
+                  width=10).pack(side="left", padx=3)
+        tk.Button(top, text="保存结果", command=self.save,
+                  width=10).pack(side="left", padx=3)
+        tk.Button(top, text="撤销", command=self.undo_edit,
+                  width=8).pack(side="left", padx=3)
 
         self.var_preview = tk.BooleanVar(value=False)
-        ttk.Checkbutton(toolbar, text="预览修复效果", variable=self.var_preview,
-                        command=self.refresh).pack(side="left", padx=(0, 18))
+        tk.Checkbutton(top, text="预览白孔", variable=self.var_preview,
+                       command=self.refresh, bg="#202020", fg="white",
+                       selectcolor="#404040", activebackground="#202020",
+                       activeforeground="white").pack(side="left", padx=10)
 
-        ttk.Label(toolbar, text="编辑工具", style="Section.TLabel").pack(side="left", padx=(0, 8))
+        tk.Label(top, text="模式:", bg="#202020", fg="white").pack(side="left", padx=(14, 2))
         self.mode = tk.StringVar(value="view")
-        for txt, val in (("浏览", "view"), ("手动点孔", "add"), ("删除齿孔", "del")):
-            ttk.Radiobutton(toolbar, text=txt, value=val, variable=self.mode).pack(side="left", padx=5)
+        for txt, val in (("浏览", "view"), ("手动点孔", "add"), ("删孔", "del")):
+            tk.Radiobutton(top, text=txt, value=val, variable=self.mode,
+                           bg="#202020", fg="white", selectcolor="#404040",
+                           activebackground="#202020",
+                           activeforeground="white").pack(side="left")
 
-        workspace = ttk.Frame(shell, style="Card.TFrame", padding=10)
-        workspace.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(workspace, width=CANVAS_W, height=CANVAS_H,
-                                bg="#ECECF0", highlightthickness=0, bd=0)
-        self.canvas.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(self.root, width=CANVAS_W, height=CANVAS_H,
+                                bg="#111111", highlightthickness=0)
+        self.canvas.pack(padx=8, pady=4)
         self.canvas.bind("<Button-1>", self.on_canvas_click)
-        self.canvas.bind("<Configure>", self._on_canvas_resize)
-        self.root.bind("<Command-z>", lambda _event: self.undo_edit())
-        self.root.bind("<Control-z>", lambda _event: self.undo_edit())
 
-        footer = ttk.Frame(shell, style="Card.TFrame", padding=(14, 10))
-        footer.pack(fill="x", pady=(12, 0))
-        self.status_var = tk.StringVar(value="准备就绪 · 可多选照片批量处理；单张照片支持自动识别与手动校正")
-        ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel",
-                  anchor="w").pack(fill="x")
+        self.status_var = tk.StringVar(value="就绪：可选择单张或多张照片；单张支持手动校正")
+        tk.Label(self.root, textvariable=self.status_var, bg="#181818",
+                 fg="#eeeeee", anchor="w", padx=8,
+                 font=("Arial", 11)).pack(fill="x")
 
-    def _on_canvas_resize(self, _event=None):
-        if self.img is not None:
-            self.refresh()
 
     # ---- 坐标映射 ----
     def _to_image(self, cx, cy):
