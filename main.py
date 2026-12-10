@@ -387,6 +387,8 @@ class App:
                   width=10).pack(side="left", padx=3)
         tk.Button(top, text="保存结果", command=self.save,
                   width=10).pack(side="left", padx=3)
+        tk.Button(top, text="批量处理", command=self.batch_process,
+                  width=10).pack(side="left", padx=3)
 
         self.var_preview = tk.BooleanVar(value=False)
         tk.Checkbutton(top, text="预览白孔", variable=self.var_preview,
@@ -414,6 +416,30 @@ class App:
         self.status_var = tk.StringVar(value="就绪：请先打开一张已去色罩的翻拍图")
         tk.Label(self.root, textvariable=self.status_var, bg="#181818",
                  fg="#cccccc", anchor="w", padx=8).pack(fill="x")
+
+    # ---- 批量处理 ----
+    def batch_process(self):
+        paths = filedialog.askopenfilenames(
+            title="选择要批量处理的照片",
+            filetypes=[("图片", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp"),
+                       ("所有文件", "*.*")])
+        if not paths:
+            return
+        output_dir = filedialog.askdirectory(title="选择批量处理结果保存文件夹")
+        if not output_dir:
+            return
+
+        self.status_var.set(f"正在批量处理 {len(paths)} 张照片，请稍候…")
+        self.root.update_idletasks()
+        ok, failed = process_batch(paths, output_dir)
+        summary = f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张。\\n结果保存位置：{output_dir}"
+        if failed:
+            summary += "\\n\\n未成功处理的文件（可能未检测到足够的真实齿孔，或读写失败）：\\n"
+            summary += "\\n".join(os.path.basename(p) for p in failed[:15])
+            if len(failed) > 15:
+                summary += f"\\n另有 {len(failed) - 15} 个文件未列出。"
+        self.status_var.set(f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张")
+        messagebox.showinfo(APP_NAME, summary)
 
     # ---- 坐标映射 ----
     def _to_image(self, cx, cy):
@@ -540,35 +566,54 @@ class App:
             messagebox.showerror(APP_NAME, "保存失败，请检查路径或格式")
 
 
-# ---------------- 拖拽批处理模式 ----------------
-def batch_mode(files):
-    root = tk.Tk()
-    root.withdraw()
-    ok, fail = 0, []
+# ---------------- 批量处理（每张照片独立检测） ----------------
+def process_batch(files, output_dir):
+    ok, failed = 0, []
+    os.makedirs(output_dir, exist_ok=True)
+
     for f in files:
         img = imread_u(f)
         if img is None:
-            fail.append(f)
+            failed.append(f)
             continue
+
+        # 每张照片独立定位主体、识别真实齿孔并校验；不复用其他照片的位置。
         raw = detect_holes(img)
         boxes = complete_grid(raw, img.shape)
         if not boxes:
-            fail.append(f)
+            failed.append(f)
             continue
+
         mask = build_mask(img.shape, boxes, pad=0, radius=0.25)
         out = apply_white(img, mask)
-        base, ext = os.path.splitext(f)
-        # PNG 无损保存，避免 JPEG 压缩破坏纯白齿孔像素。
-        if imwrite_u(base + "_holes.png", out):
+
+        stem = os.path.splitext(os.path.basename(f))[0]
+        output_path = os.path.join(output_dir, stem + "_holes.png")
+        suffix = 2
+        while os.path.exists(output_path):
+            output_path = os.path.join(output_dir, f"{stem}_holes_{suffix}.png")
+            suffix += 1
+
+        # 统一输出 PNG，确保填充区域保持纯白。
+        if imwrite_u(output_path, out):
             ok += 1
         else:
-            fail.append(f)
+            failed.append(f)
 
-    msg = f"批处理完成：成功 {ok} 张"
-    if fail:
-        msg += f"\n失败 {len(fail)} 张（未检测到齿孔或读写失败）：\n"
-        msg += "\n".join(os.path.basename(x) for x in fail[:10])
-    messagebox.showinfo(APP_NAME, msg)
+    return ok, failed
+
+
+# ---------------- 命令行拖拽批处理兼容 ----------------
+def batch_mode(files):
+    root = tk.Tk()
+    root.withdraw()
+    output_dir = filedialog.askdirectory(title="选择批量处理结果保存文件夹")
+    if output_dir:
+        ok, failed = process_batch(files, output_dir)
+        msg = f"批处理完成：成功 {ok} 张，失败 {len(failed)} 张"
+        if failed:
+            msg += "\\n" + "\\n".join(os.path.basename(x) for x in failed[:15])
+        messagebox.showinfo(APP_NAME, msg)
     root.destroy()
 
 
