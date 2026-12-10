@@ -1,6 +1,6 @@
 import numpy as np
 
-from main import _boxes_from_detected_pairs, _fit_regular_sequence, build_mask, apply_white
+from main import (_boxes_from_detected_pairs, _fit_regular_sequence, _row_is_consistent,\n                  _enhance_film_edges, build_mask, apply_white)
 
 
 def test_sequence_filter_never_invents_missing_holes():
@@ -43,3 +43,31 @@ def test_fill_changes_only_masked_pixels():
     result = apply_white(source, mask)
     assert np.all(result[mask > 0] == 255)
     assert np.array_equal(result[mask == 0], source[mask == 0])
+
+
+
+def test_row_consistency_rejects_vertical_outlier():
+    regular = [
+        (0.9, 100.0, 20.0),
+        (0.9, 250.0, 21.0),
+        (0.9, 400.0, 20.5),
+        (0.9, 550.0, 22.0),
+    ]
+    assert _row_is_consistent(regular, max_residual=8.0)
+
+    with_outlier = regular + [(0.95, 700.0, 85.0)]
+    assert not _row_is_consistent(with_outlier, max_residual=8.0)
+
+
+def test_contrast_enhancement_returns_image_sized_edges():
+    import cv2
+    source = np.zeros((240, 480), dtype=np.uint8)
+    # Low-contrast rounded-rectangle-like marks on a dark, slowly varying base.
+    for x in (60, 150, 240, 330, 420):
+        cv2.rectangle(source, (x - 12, 20), (x + 12, 52), 18, -1)
+    enhanced, edges = _enhance_film_edges(source)
+    assert enhanced.shape == source.shape
+    assert edges.shape == source.shape
+    assert enhanced.dtype == np.uint8
+    assert edges.dtype == np.uint8
+    assert np.count_nonzero(edges) > 0
