@@ -627,6 +627,10 @@ class App:
             return
         self.path = path
         self.img = img
+        self.reference_img = None
+        self.reference_path = None
+        if hasattr(self, "reference_var"):
+            self.reference_var.set("尚未添加参考照片")
         image_h, image_w = img.shape[:2]
         long_edge = float(max(image_h, image_w))
         if image_h > image_w:
