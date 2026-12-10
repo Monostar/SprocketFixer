@@ -456,6 +456,8 @@ class App:
         self.off_x = 0
         self.off_y = 0
         self.photo = None
+        self.reference_img = None
+        self.reference_path = None
         self.def_w, self.def_h = 40.0, 28.0
         self._job = None
 
@@ -490,10 +492,37 @@ class App:
                            activebackground="#202020",
                            activeforeground="white").pack(side="left")
 
-        self.canvas = tk.Canvas(self.root, width=CANVAS_W, height=CANVAS_H,
+        content = tk.Frame(self.root, bg="#202020")
+        content.pack(fill="both", expand=True, padx=8, pady=4)
+
+        self.canvas = tk.Canvas(content, width=CANVAS_W, height=CANVAS_H,
                                 bg="#111111", highlightthickness=0)
-        self.canvas.pack(padx=8, pady=4)
+        self.canvas.pack(side="left", padx=(0, 10), pady=0)
         self.canvas.bind("<Button-1>", self.on_canvas_click)
+
+        # 备用辅助识别区：默认不需要操作，自动检测失败时才使用。
+        side = tk.Frame(content, bg="#292929", width=205,
+                        highlightbackground="#454545", highlightthickness=1)
+        side.pack(side="left", fill="y")
+        side.pack_propagate(False)
+        tk.Label(side, text="辅助识别", bg="#292929", fg="#f2f2f2",
+                 font=("Arial", 13, "bold")).pack(anchor="w", padx=12, pady=(16, 5))
+        tk.Label(side, text="自动检测失败时使用", bg="#292929", fg="#aaaaaa",
+                 font=("Arial", 9)).pack(anchor="w", padx=12, pady=(0, 14))
+        tk.Button(side, text="添加辅助照片…",
+                  command=self.add_reference_photo, width=19).pack(
+                      padx=10, pady=4)
+        self.reference_var = tk.StringVar(value="尚未添加参考照片")
+        tk.Label(side, textvariable=self.reference_var, bg="#292929",
+                 fg="#cccccc", wraplength=175, justify="left",
+                 font=("Arial", 9)).pack(anchor="w", padx=12, pady=(8, 12))
+        tk.Label(side, text="要求是同一张底片、同一个画面。程序会匹配共同画面特征，将参考照片中的齿孔位置映射到当前照片。",
+                 bg="#292929", fg="#999999", wraplength=175,
+                 justify="left", font=("Arial", 9)).pack(
+                     anchor="w", padx=12, pady=4)
+        tk.Button(side, text="移除辅助照片",
+                  command=self.clear_reference_photo, width=19).pack(
+                      padx=10, pady=(12, 4))
 
         # 齿孔尺寸与圆角由胶片长边比例固定，不提供改变填白几何尺寸的滑块。
         # 预览与保存共用同一套固定掩膜参数，避免显示和导出结果不一致。
@@ -525,6 +554,60 @@ class App:
                 summary += f"\\n另有 {len(failed) - 15} 个文件未列出。"
         self.status_var.set(f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张")
         messagebox.showinfo(APP_NAME, summary)
+
+    # ---- 辅助照片（自动检测失败时的备用路径） ----
+    def add_reference_photo(self):
+        if self.img is None:
+            messagebox.showinfo(APP_NAME, "请先打开需要修复的当前照片")
+            return
+        path = filedialog.askopenfilename(
+            title="选择同一张底片的翻拍前参考照片",
+            filetypes=[("图片", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp"),
+                       ("所有文件", "*.*")])
+        if not path:
+            return
+        reference = imread_u(path)
+        if reference is None:
+            messagebox.showerror(APP_NAME, "无法读取辅助照片")
+            return
+
+        self.status_var.set("正在参考照片中识别齿孔…")
+        self.root.update_idletasks()
+        ref_boxes = complete_grid(detect_holes(reference), reference.shape)
+        if len(ref_boxes) != 16:
+            messagebox.showwarning(
+                APP_NAME,
+                f"辅助照片中只识别到 {len(ref_boxes)} 个齿孔，无法可靠映射。"
+                "\n请选一张能完整看到同一张底片 16 个齿孔的照片。")
+            self.status_var.set("辅助照片识别未通过；当前照片未改变")
+            return
+
+        mapped, info = map_reference_boxes(reference, self.img, ref_boxes)
+        if len(mapped) != 16:
+            messagebox.showwarning(
+                APP_NAME,
+                "无法可靠地将辅助照片映射到当前照片：\n" +
+                info.get("reason", "几何匹配失败") +
+                "\n\n请确认两张照片是同一张底片、同一个画面，且有足够的共同画面细节。")
+            self.status_var.set("辅助照片映射失败；当前检测结果未改变")
+            return
+
+        self.reference_img = reference
+        self.reference_path = path
+        self.boxes = mapped
+        arr = np.asarray(mapped, dtype=np.float32)
+        self.def_w = float(np.median(arr[:, 2]))
+        self.def_h = float(np.median(arr[:, 3]))
+        self.reference_var.set(os.path.basename(path) +
+                               f"\n已映射 16 个齿孔（匹配内点 {info['inliers']}）")
+        self.refresh()
+        self.status_var.set("辅助识别完成：已映射 16 个齿孔；请检查叠加位置，确认后再保存")
+
+    def clear_reference_photo(self):
+        self.reference_img = None
+        self.reference_path = None
+        self.reference_var.set("尚未添加参考照片")
+        self.status_var.set("已移除辅助照片；当前齿孔框保持不变")
 
     # ---- 坐标映射 ----
     def _to_image(self, cx, cy):
