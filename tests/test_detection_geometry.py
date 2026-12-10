@@ -132,3 +132,31 @@ def test_component_track_detection_keeps_only_real_periodic_marks():
     detected = _periodic_component_row(points, 150 * 1.55, 150 * 1.80)
     detected_x = [round(p[1]) for p in detected]
     assert detected_x == expected
+
+
+
+def test_horizontal_detector_uses_both_edge_tracks_and_keeps_actual_centers():
+    import cv2
+    from main import _detect_horizontal_film
+
+    image = np.zeros((1843, 2048, 3), dtype=np.uint8)
+    image[272:1601, 60:1988] = 110
+    expected_x = [172, 420, 665, 913, 1158, 1403, 1654, 1900]
+
+    # 上边缘：增强后才清晰可见的微弱单轨亮痕。
+    for x in expected_x:
+        cv2.rectangle(image, (x - 3, 193), (x + 3, 200), (4, 4, 4), -1)
+
+    # 下边缘：每个孔的上下边缘各留下一个微弱短划痕。
+    for x in expected_x:
+        cv2.rectangle(image, (x - 3, 1602), (x + 3, 1610), (5, 5, 5), -1)
+        cv2.rectangle(image, (x - 3, 1667), (x + 3, 1675), (5, 5, 5), -1)
+
+    boxes = _detect_horizontal_film(image, (60, 272, 1988, 1601))
+    assert len(boxes) == 16
+    centers = sorted((round(b[0] + b[2] / 2), round(b[1] + b[3] / 2))
+                     for b in boxes)
+    top = [x for x, y in centers if y < 500]
+    bottom = [x for x, y in centers if y > 1000]
+    assert top == expected_x
+    assert bottom == expected_x
