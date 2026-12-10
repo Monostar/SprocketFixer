@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 胶片齿孔修复工具
-流程：照片/胶片方向定位 -> 原图齿孔候选识别 -> 尺寸/周期校验 -> 实际中心定位 -> 固定比例掩膜
+流程：定位齿孔矩形边缘并计算中心 -> 共线/等间距验证 -> 固定比例掩膜
 """
 import os
 import sys
@@ -206,165 +206,165 @@ def _sample_profile(profile, x):
     return float(np.max(profile[lo:hi])) if hi > lo else 0.0
 
 
-def _fit_eight_centers(energy, y_start, y_end):
+def _validate_row_geometry(points, standard_h):
     """
-    在一条片基带内拟合恰好 8 个真实反差中心。
-    横向节距作为搜索先验；中心位置必须有局部像素响应，不插值补孔。
+    对已经从真实齿孔轮廓得到的中心点做几何验证。
+    points 为 (score, center_x, center_y)；这里只验证，不移动或生成中心点。
     """
-    h, w = energy.shape
-    y_start, y_end = max(0, int(y_start)), min(h, int(y_end))
-    if y_end - y_start < 12:
-        return None
+    if len(points) != 8:
+        return False, {"reason": "每排必须识别到 8 个真实齿孔"}
 
-    roi = energy[y_start:y_end, :]
-    # 去除横向缓慢变化的片基亮度，只累计局部正反差。
-    background = cv2.GaussianBlur(roi, (0, 0), sigmaX=18, sigmaY=0)
-    residual = np.maximum(roi - background, 0)
-    profile = residual.sum(axis=0)
-    profile = cv2.GaussianBlur(
-        profile.reshape(1, -1).astype(np.float32), (0, 0), sigmaX=2
-    ).ravel()
-    median = float(np.median(profile))
-    mad = float(np.median(np.abs(profile - median))) + 1e-4
-    normalized = np.maximum((profile - median) / (1.4826 * mad), 0)
+    pts = np.asarray([[p[1], p[2]] for p in sorted(points, key=lambda p: p[1])],
+                     dtype=np.float32)
+    dx = np.diff(pts[:, 0])
+    if np.any(dx <= 0):
+        return False, {"reason": "中心点横向顺序异常"}
 
-    # 35mm 横向画幅的 8 个孔覆盖大部分宽度；允许翻拍裁切和轻微缩放。
-    best = None
-    x0_min, x0_max = int(w * 0.045), int(w * 0.125)
-    pitch_min, pitch_max = w * 0.105, w * 0.14
-    for pitch in np.arange(pitch_min, pitch_max + 0.25, 0.5):
-        for x0 in range(x0_min, x0_max + 1):
-            xs = x0 + np.arange(8, dtype=np.float32) * pitch
-            if xs[-1] >= w - 8:
-                continue
-            values = np.array([_sample_profile(normalized, x) for x in xs])
-            # 均值寻找整体周期，低分位惩罚单个强印字/灰尘主导拟合。
-            score = float(values.mean() + 0.30 * np.percentile(values, 25))
-            if best is None or score > best[0]:
-                best = (score, xs, pitch, values)
+    pitch = float(np.median(dx))
+    spacing_rms = float(np.sqrt(np.mean((dx - pitch) ** 2)))
+    spacing_max = float(np.max(np.abs(dx - pitch)))
+    if spacing_rms > max(2.5, pitch * 0.025) or spacing_max > pitch * 0.06:
+        return False, {
+            "reason": "相邻齿孔中心间距不均匀",
+            "spacing_rms": spacing_rms,
+            "pitch": pitch
+        }
 
-    if best is None:
-        return None
-    profile_score, xs, pitch, values = best
-    if float(np.median(values)) < 0.45 or float(np.min(values)) < 0.12:
-        return None
+    # 允许整排有轻微倾斜，但中心点必须贴近同一条直线。
+    slope, intercept = np.polyfit(pts[:, 0], pts[:, 1], 1)
+    y_fit = slope * pts[:, 0] + intercept
+    line_rms = float(np.sqrt(np.mean((pts[:, 1] - y_fit) ** 2)))
+    if line_rms > max(2.5, standard_h * 0.035):
+        return False, {
+            "reason": "齿孔中心点不在同一条直线上",
+            "line_rms": line_rms
+        }
 
-    # 在 8 个横向位置上联合拟合一条轻微倾斜的中心线。
-    band_energy = energy[y_start:y_end, :]
-    norm_energy = band_energy / (float(np.median(band_energy)) +
-                                 1.4826 * float(np.median(
-                                     np.abs(band_energy - np.median(band_energy))
-                                 )) + 1e-3)
-    x_center = float(np.mean(xs))
-    line_best = None
-    for slope in np.arange(-0.012, 0.0121, 0.001):
-        for y0 in range(y_start + 3, y_end - 3):
-            ys = y0 + slope * (xs - x_center)
-            vals = []
-            for x, y in zip(xs, ys):
-                xi, yi = int(round(float(x))), int(round(float(y))) - y_start
-                patch = norm_energy[max(0, yi - 2):min(norm_energy.shape[0], yi + 3),
-                                    max(0, xi - 2):min(w, xi + 3)]
-                vals.append(float(np.max(patch)) if patch.size else 0.0)
-            vals = np.asarray(vals)
-            score = float(vals.mean() + 0.25 * np.percentile(vals, 25))
-            if line_best is None or score > line_best[0]:
-                line_best = (score, ys.copy(), slope, vals.copy())
-
-    if line_best is None:
-        return None
-    _, predicted_y, _, line_values = line_best
-    # 每个中心只允许在拟合线附近做很小的局部修正。
-    refined = []
-    for x, y in zip(xs, predicted_y):
-        xi, yi = int(round(float(x))), int(round(float(y)))
-        xa, xb = max(0, xi - 4), min(w, xi + 5)
-        ya, yb = max(0, yi - y_start - 3), min(norm_energy.shape[0], yi - y_start + 4)
-        patch = norm_energy[ya:yb, xa:xb]
-        if patch.size == 0:
-            return None
-        py, px = np.unravel_index(int(np.argmax(patch)), patch.shape)
-        refined.append((float(xa + px), float(y_start + ya + py)))
-    refined = np.asarray(refined, dtype=np.float32)
-
-    # 重新拟合横向节距与纵向直线，限制几何误差。
-    indices = np.arange(8, dtype=np.float32)
-    pitch_fit, x_intercept = np.polyfit(indices, refined[:, 0], 1)
-    y_slope, y_intercept = np.polyfit(refined[:, 0], refined[:, 1], 1)
-    x_pred = x_intercept + pitch_fit * indices
-    y_pred = y_intercept + y_slope * refined[:, 0]
-    x_rms = float(np.sqrt(np.mean((refined[:, 0] - x_pred) ** 2)))
-    y_rms = float(np.sqrt(np.mean((refined[:, 1] - y_pred) ** 2)))
-    if not (pitch_min <= pitch_fit <= pitch_max):
-        return None
-    if x_rms > max(3.0, pitch_fit * 0.018) or y_rms > 5.0:
-        return None
-
-    # 将 8 个实测候选投影到最佳直线/等间距模型上；
-    # 每个投影点都必须先通过上面的局部像素证据检查。
-    fitted_centers = np.column_stack((x_pred, y_pred)).astype(np.float32)
-    return {
-        "centers": fitted_centers,
-        "pitch": float(pitch_fit),
-        "x_rms": x_rms,
-        "y_rms": y_rms,
-        "evidence": float(np.median(values)),
-        "score": profile_score
+    return True, {
+        "pitch": pitch,
+        "spacing_rms": spacing_rms,
+        "line_rms": line_rms,
+        "slope": float(slope)
     }
 
 
 def _detect_horizontal_film(img_bgr, bounds=None):
     """
-    强化反差 + 16 孔联合几何约束：
-    上下片基分别识别 8 个中心；每排中心近似共线、等间距。
-    只有两排均找到 8 个具有局部像素证据的中心，才输出 16 个填充框。
+    先用圆角矩形边缘模板识别每个齿孔的真实中心，
+    再用共线性、等间距和上下排对应关系筛除误检。
+    几何模型只验证中心点，不投影、不移动、不补造中心点。
     """
     h, w = img_bgr.shape[:2]
     long_edge = float(max(h, w))
     standard_w = max(12, int(round(long_edge * 0.0527)))
     standard_h = max(12, int(round(long_edge * 0.0732)))
-    if bounds is None:
-        return []
-    _, by0, _, by1 = bounds
-    photo_h = max(1, by1 - by0)
+
+    # 沿用已验证过的照片主体边缘搜索范围，避免搜索整张照片。
+    top_end = int(h * 0.16)
+    bottom_start = int(h * 0.78)
+    if bounds is not None:
+        _, by0, _, by1 = bounds
+        photo_h = max(1, by1 - by0)
+        if by0 > h * 0.08:
+            top_end = min(top_end, int(by0 + photo_h * 0.04))
+        if by1 < h * 0.92:
+            bottom_start = max(bottom_start, int(by1 - photo_h * 0.04))
+
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    energy = _contrast_energy(img_bgr)
+    enhanced = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8)).apply(gray)
+    edge = cv2.Canny(enhanced, 10, 30)
+    best = None
 
-    # 仅搜索紧贴照片边缘的片基窄带，远离顶部型号文字和底部条码。
-    # 避开照片边界本身的强边缘：上排孔痕位于上片基中段；
-    # 下排孔痕紧邻照片外侧，且必须在底部印字/条码之前。
-    top_band = max(35, int(photo_h * 0.085))
-    top_gap = max(10, int(photo_h * 0.03))
-    bottom_gap = max(2, int(photo_h * 0.0015))
-    bottom_band = max(35, int(photo_h * 0.04))
-    top_start = max(0, by0 - top_band)
-    top_end = max(top_start + 12, by0 - top_gap)
-    bottom_start = min(h - 12, by1 + bottom_gap)
-    bottom_end = min(h, by1 + bottom_band)
+    # 第一阶段：识别齿孔的矩形边缘，并由模板匹配位置直接得到中心点。
+    for scale_step in range(-4, 5):
+        scale = 1.0 + scale_step * 0.02
+        tw = max(12, int(round(standard_w * scale)))
+        th = max(12, int(round(standard_h * scale)))
+        template = _rounded_rect_ring(
+            tw, th, int(round(min(tw, th) * 0.25)),
+            max(1, int(round(min(tw, th) * 0.018)))
+        )
+        top = _template_peaks(
+            edge, template, 0, top_end,
+            min_score=0.085, min_separation=int(w * 0.045)
+        )
+        bottom = _template_peaks(
+            edge, template, bottom_start, h,
+            min_score=0.085, min_separation=int(w * 0.045)
+        )
+        if len(top) < 8 or len(bottom) < 8:
+            continue
 
-    top = _fit_eight_centers(energy, top_start, top_end)
-    bottom = _fit_eight_centers(energy, bottom_start, bottom_end)
-    if top is None or bottom is None:
+        # 第二阶段：按横向位置配对上下排的真实中心，不从网格推算位置。
+        pairs = []
+        used_bottom = set()
+        align_tol = max(8.0, standard_w * 0.35)
+        for a in sorted(top, key=lambda p: p[1]):
+            options = [
+                (abs(a[1] - b[1]), j, b)
+                for j, b in enumerate(bottom) if j not in used_bottom
+            ]
+            if not options:
+                continue
+            distance, j, b = min(options, key=lambda item: item[0])
+            if distance <= align_tol:
+                used_bottom.add(j)
+                pairs.append((
+                    (a[0] + b[0]) / 2.0,
+                    (a[1] + b[1]) / 2.0,
+                    a[1], a[2], b[1], b[2]
+                ))
+        if len(pairs) < 8:
+            continue
+
+        # 第三阶段：验证两排是否形成 8 个连续、均匀的真实孔位。
+        pairs.sort(key=lambda item: item[1])
+        fitted = _fit_regular_sequence(
+            pairs,
+            pitch_min=standard_w * 1.8,
+            pitch_max=standard_w * 2.8,
+            tolerance=0.10
+        )
+        if fitted is None:
+            continue
+        inlier_pairs, pitch, keys, residual = fitted
+        if len(inlier_pairs) != 8 or len(keys) != 8:
+            continue
+        if keys[-1] - keys[0] != 7 or residual > 0.075:
+            continue
+
+        top_centers = [(p[0], p[2], p[3]) for p in inlier_pairs]
+        bottom_centers = [(p[0], p[4], p[5]) for p in inlier_pairs]
+        top_ok, top_metrics = _validate_row_geometry(top_centers, standard_h)
+        bottom_ok, bottom_metrics = _validate_row_geometry(bottom_centers, standard_h)
+        if not top_ok or not bottom_ok:
+            continue
+
+        # 上下排对应的中心 X 也必须一致；不把两排中心强制改成同一 X。
+        alignment = float(np.sqrt(np.mean([
+            (p[2] - p[4]) ** 2 for p in inlier_pairs
+        ])))
+        if alignment > max(8.0, pitch * 0.035):
+            continue
+
+        average_score = float(np.mean([p[0] for p in inlier_pairs]))
+        score = (
+            80.0 + average_score * 5.0
+            - residual * 20.0
+            - top_metrics["line_rms"]
+            - bottom_metrics["line_rms"]
+            - alignment * 0.1
+        )
+        if best is None or score > best[0]:
+            best = (score, inlier_pairs)
+
+    if best is None:
         return []
-    if abs(top["pitch"] - bottom["pitch"]) > max(5.0, top["pitch"] * 0.035):
-        return []
 
-    top_x = top["centers"][:, 0]
-    bottom_x = bottom["centers"][:, 0]
-    alignment = float(np.sqrt(np.mean((top_x - bottom_x) ** 2)))
-    if alignment > max(10.0, top["pitch"] * 0.045):
-        return []
+    # 输出仍然使用轮廓匹配得到的原始中心点；固定尺寸只决定填白框大小。
+    _, inlier_pairs = best
+    return _boxes_from_detected_pairs(inlier_pairs, standard_w, standard_h)
 
-    pairs = []
-    for i in range(8):
-        tx, ty = map(float, top["centers"][i])
-        bx, by = map(float, bottom["centers"][i])
-        pairs.append((
-            float(min(top["evidence"], bottom["evidence"])),
-            float((tx + bx) / 2.0),
-            tx, ty, bx, by
-        ))
-    return _boxes_from_detected_pairs(pairs, standard_w, standard_h)
 
 def _boxes_from_detected_pairs(pairs, standard_w, standard_h):
     """将标准尺寸放到真实检测中心；不插值、不补齐任何未检测位置。"""
@@ -738,6 +738,11 @@ class App:
             p1 = (int(x * self.scale), int(y * self.scale))
             p2 = (int((x + bw) * self.scale), int((y + bh) * self.scale))
             cv2.rectangle(disp, p1, p2, (0, 80, 255), 1)
+            # 绿色实心点标记由齿孔边缘匹配得到的中心，便于人工检查定位偏差。
+            center = (int(round((x + bw / 2.0) * self.scale)),
+                      int(round((y + bh / 2.0) * self.scale)))
+            cv2.circle(disp, center, 5, (0, 0, 0), -1)
+            cv2.circle(disp, center, 3, (0, 255, 0), -1)
 
         rgb = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
         self.photo = ImageTk.PhotoImage(Image.fromarray(rgb))
