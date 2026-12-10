@@ -43,3 +43,42 @@ def test_fill_changes_only_masked_pixels():
     result = apply_white(source, mask)
     assert np.all(result[mask > 0] == 255)
     assert np.array_equal(result[mask == 0], source[mask == 0])
+
+
+
+def test_contrast_detector_requires_two_rows_of_eight_real_signals():
+    import cv2
+    from main import detect_holes
+
+    height, width = 1843, 2048
+    image = np.zeros((height, width, 3), dtype=np.uint8)
+    rng = np.random.default_rng(17)
+    # 中央照片区域带有纹理，帮助 find_photo_bounds 定位主体边界。
+    texture = rng.integers(25, 220, size=(1329, 1928, 3), dtype=np.uint8)
+    image[272:1601, 60:1988] = texture
+
+    # 两排各 8 个弱信号：上排蓝紫色微弱痕迹，下排黄绿色微弱痕迹。
+    for i in range(8):
+        x = int(round(173 + i * 247.0))
+        cv2.line(image, (x - 2, 194), (x + 2, 197), (24, 20, 28), 1)
+        cv2.line(image, (x - 2, 1603 + (i % 3)), (x + 2, 1606 + (i % 3)),
+                 (35, 38, 18), 1)
+
+    # 上方型号字样、下方条码样式干扰均远离孔轨道。
+    cv2.putText(image, "FUJI 400", (420, 50), cv2.FONT_HERSHEY_SIMPLEX,
+                1.0, (180, 180, 180), 2)
+    for x in range(180, 1900, 35):
+        cv2.rectangle(image, (x, 1700), (x + 8, 1780), (180, 180, 180), -1)
+
+    boxes = detect_holes(image)
+    assert len(boxes) == 16
+    centers = np.array([[b[0] + b[2] / 2, b[1] + b[3] / 2] for b in boxes])
+    top = centers[0::2]
+    bottom = centers[1::2]
+    assert len(top) == 8 and len(bottom) == 8
+    assert np.all(np.diff(top[:, 0]) > 0)
+    assert np.all(np.diff(bottom[:, 0]) > 0)
+    assert np.std(np.diff(top[:, 0])) < 4.0
+    assert np.std(np.diff(bottom[:, 0])) < 4.0
+    assert np.std(top[:, 1]) < 4.0
+    assert np.std(bottom[:, 1]) < 5.0
