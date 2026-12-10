@@ -1,6 +1,7 @@
 import numpy as np
 
-from main import (_boxes_from_detected_pairs, _fit_regular_sequence, _row_is_consistent, _filter_row_points,\n                  _enhance_film_edges, build_mask, apply_white)
+from main import (_boxes_from_detected_pairs, _fit_regular_sequence, _row_is_consistent, _filter_row_points,
+                  _enhance_film_edges, build_mask, apply_white)
 
 
 def test_sequence_filter_never_invents_missing_holes():
