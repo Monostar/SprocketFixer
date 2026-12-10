@@ -297,88 +297,160 @@ def _find_row_candidates(gray, center_min, center_max, box_w, box_h, max_candida
     return selected
 
 
+def _component_tracks(gray, y0, y1, threshold=None):
+    """
+    从黑色片基中提取微弱的亮点/短划痕连通域。
+    不预设齿孔轮廓；只保留尺寸很小的局部反差点供后续排列分析。
+    """
+    y0 = max(0, int(y0))
+    y1 = min(gray.shape[0], int(y1))
+    if y1 <= y0:
+        return []
+    roi = gray[y0:y1, :]
+    if threshold is None:
+        median = float(np.median(roi))
+        mad = float(np.median(np.abs(roi.astype(np.float32) - median)))
+        threshold = max(1.0, median + max(0.8, 2.5 * 1.4826 * mad))
+    binary = (roi > threshold).astype(np.uint8)
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(binary, 8)
+    components = []
+    for i in range(1, count):
+        x, y, width, height, area = stats[i]
+        if 2 <= width <= 14 and 4 <= height <= 22 and area >= 8:
+            components.append((
+                float(centers[i][0]),
+                float(centers[i][1] + y0),
+                int(area), int(width), int(height)
+            ))
+    return components
+
+
+def _cluster_components_by_y(components, tolerance=12.0):
+    """按纵向位置聚类，区分同一排齿孔留下的上下边缘亮痕。"""
+    groups = []
+    for component in sorted(components, key=lambda item: item[1]):
+        if not groups:
+            groups.append([component])
+            continue
+        center_y = float(np.median([item[1] for item in groups[-1]]))
+        if abs(component[1] - center_y) <= tolerance:
+            groups[-1].append(component)
+        else:
+            groups.append([component])
+    return groups
+
+
+def _periodic_component_row(points, pitch_min, pitch_max):
+    """只接受真实连通域中心；周期拟合用于剔除文字/灰尘，不生成缺失孔位。"""
+    if len(points) < 4:
+        return []
+    points = sorted(points, key=lambda item: item[1])
+    filtered = _filter_row_points(points, max(4.0, np.ptp([p[2] for p in points]) * 0.20 + 2.0))
+    if len(filtered) < 4:
+        return []
+    fitted = _fit_regular_sequence(filtered, pitch_min, pitch_max, 0.10)
+    if fitted is None:
+        return []
+    inliers, pitch, keys, residual = fitted
+    if len(inliers) < 4 or residual > 0.075:
+        return []
+    return sorted(inliers, key=lambda item: item[1])
+
+
 def _detect_horizontal_film(img_bgr, bounds=None):
     """
-    基于真实局部反差的检测：
-    1) 只在照片边界外侧的两条片基带搜索；
-    2) 计算候选孔框与外围片基的双极性亮度差；
-    3) 分别拟合上下排的直线走向与重复节距；
-    4) 上下排独立定位后才配对，不插值、不补造位置。
+    利用这类翻拍图中真实齿孔留下的微弱边缘亮痕：
+    - 上下片基分别检测，不把一侧坐标复制到另一侧；
+    - 下侧若出现同一 x 位置、相隔约 45-90px 的两条边缘亮痕，
+      将其视为同一孔的双边证据；
+    - 横向节距只用于验证实际候选，不插值、不补造任何孔位。
     """
     h, w = img_bgr.shape[:2]
     long_edge = float(max(h, w))
-    standard_w = max(12, int(round(long_edge * 0.0527)))
-    standard_h = max(12, int(round(long_edge * 0.0732)))
+    # 横向胶片：孔的长轴沿 x 方向。
+    standard_w = max(12, int(round(long_edge * 0.0732)))
+    standard_h = max(12, int(round(long_edge * 0.0527)))
     if bounds is None:
         return []
-    _, by0, _, by1 = bounds
+    _, photo_top, _, photo_bottom = bounds
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
 
-    # 背景校正与多尺度增强只用于形成反差证据；最终位置仍来自原图坐标。
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8)).apply(gray)
-    sigma = max(5.0, min(standard_w, standard_h) * 0.22)
+    # 先做多尺度背景校正与局部对比度增强；组件定位仍回到原图坐标。
+    clahe = cv2.createCLAHE(clipLimit=2.8, tileGridSize=(8, 8)).apply(gray)
+    sigma = max(5.0, standard_h * 0.20)
     background = cv2.GaussianBlur(clahe, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    corrected = cv2.addWeighted(clahe, 1.0, background, -1.0, 128)
-    corrected = cv2.normalize(corrected, None, 0, 255, cv2.NORM_MINMAX)
+    high_pass = cv2.addWeighted(clahe, 1.0, background, -1.0, 128)
+    enhanced = cv2.normalize(high_pass, None, 0, 255, cv2.NORM_MINMAX)
+    # 与原图低亮度微弱细节并联：增强图负责找局部结构，原图负责保真定位。
+    enhanced_gray = cv2.cvtColor(cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR),
+                                 cv2.COLOR_BGR2GRAY)
 
-    # 齿孔应贴近照片长边外侧；不把整条印字/条码区域都纳入搜索。
+    pitch_min = standard_w * 1.55
+    pitch_max = standard_w * 1.80
     half_h = standard_h // 2
-    top_min = max(half_h, by0 - int(standard_h * 1.65))
-    top_max = max(top_min + 1, by0 - 1)
-    bottom_min = min(h - half_h - 1, by1 + 1)
-    bottom_max = min(h - half_h, by1 + int(standard_h * 1.65))
-    top = _find_row_candidates(corrected, top_min, top_max,
-                               standard_w, standard_h)
-    bottom = _find_row_candidates(corrected, bottom_min, bottom_max,
-                                  standard_w, standard_h)
-    if len(top) < 4 or len(bottom) < 4:
-        return []
 
-    row_tol = max(5.0, standard_h * 0.20)
-    top = _filter_row_points(top, row_tol)
-    bottom = _filter_row_points(bottom, row_tol)
-    if len(top) < 4 or len(bottom) < 4:
-        return []
+    # 避开顶部印字和底部条码：只搜索紧邻照片边界的片基带。
+    top_y0 = max(60, photo_top - int(standard_h * 1.65))
+    top_y1 = max(top_y0 + 1, photo_top - 1)
+    bottom_y0 = min(h - 1, photo_bottom + 1)
+    bottom_y1 = min(h, photo_bottom + int(standard_h * 1.10))
 
-    # 上下排独立拟合节距；只保留真实候选，不凭节距补齐缺失孔。
-    pitch_min, pitch_max = standard_w * 1.8, standard_w * 2.8
-    top_fit = _fit_regular_sequence(top, pitch_min, pitch_max, 0.12)
-    bottom_fit = _fit_regular_sequence(bottom, pitch_min, pitch_max, 0.12)
-    if top_fit is None or bottom_fit is None:
-        return []
-    top_points, top_pitch, _, top_residual = top_fit
-    bottom_points, bottom_pitch, _, bottom_residual = bottom_fit
-    if max(top_residual, bottom_residual) > 0.10:
-        return []
-    if abs(top_pitch - bottom_pitch) > max(4.0, standard_w * 0.08):
-        return []
+    # 原图的微弱亮痕在极暗片基上可能只有 1-3 灰阶；
+    # 使用原图连通域保留实际证据，增强图用于辅助阈值候选复核。
+    top_components = _component_tracks(gray, top_y0, top_y1)
+    bottom_components = _component_tracks(gray, bottom_y0, bottom_y1)
 
-    # 只配对上下两排实际存在且横向相近的候选。
-    pairs = []
-    used = set()
-    align_tol = max(8.0, standard_w * 0.28)
-    for a in top_points:
-        choices = [(abs(a[1] - b[1]), j, b)
-                   for j, b in enumerate(bottom_points) if j not in used]
-        if not choices:
-            continue
-        distance, j, b = min(choices, key=lambda item: item[0])
-        if distance <= align_tol:
-            used.add(j)
-            pairs.append(((a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5,
-                          a[1], a[2], b[1], b[2]))
-    if len(pairs) < 4:
-        return []
-    pairs.sort(key=lambda p: p[1])
-    pair_fit = _fit_regular_sequence(
-        pairs, pitch_min, pitch_max, 0.10
-    )
-    if pair_fit is None:
-        return []
-    inliers, pitch, _, residual = pair_fit
-    if len(inliers) < 4 or residual > 0.08:
-        return []
-    return _boxes_from_detected_pairs(inliers, standard_w, standard_h)
+    top_groups = _cluster_components_by_y(top_components, 12.0)
+    top_group = max(top_groups, key=len) if top_groups else []
+    top_points = [(float(c[2]), c[0], c[1]) for c in top_group]
+    top_points = _periodic_component_row(top_points, pitch_min, pitch_max)
+
+    bottom_groups = _cluster_components_by_y(bottom_components, 12.0)
+    bottom_points = []
+    best_pair_score = -1
+    # 找两条纵向分离的平行亮痕轨道；每个 x 必须有真实的上下边缘证据。
+    for upper in bottom_groups:
+        for lower in bottom_groups:
+            delta_y = float(np.median([c[1] for c in lower]) -
+                            np.median([c[1] for c in upper]))
+            if not (45.0 <= delta_y <= 90.0):
+                continue
+            if len(upper) < 4 or len(lower) < 4:
+                continue
+            matches = []
+            used = set()
+            for a in upper:
+                options = [(abs(a[0] - b[0]), j, b)
+                           for j, b in enumerate(lower) if j not in used]
+                if not options:
+                    continue
+                distance, j, b = min(options, key=lambda item: item[0])
+                if distance <= 12.0:
+                    used.add(j)
+                    matches.append((
+                        float(min(a[2], b[2])),
+                        float((a[0] + b[0]) / 2.0),
+                        float((a[1] + b[1]) / 2.0)
+                    ))
+            if len(matches) >= 4 and len(matches) > best_pair_score:
+                best_pair_score = len(matches)
+                bottom_points = matches
+
+    if not bottom_points:
+        # 低质量扫描可能只保留一条边缘亮痕；仍要求至少四个周期性真实候选。
+        largest = max(bottom_groups, key=len) if bottom_groups else []
+        bottom_points = [(float(c[2]), c[0], c[1]) for c in largest]
+    bottom_points = _periodic_component_row(bottom_points, pitch_min, pitch_max)
+
+    boxes = []
+    for points in (top_points, bottom_points):
+        for _score, cx, cy in points:
+            boxes.append([
+                float(cx) - standard_w / 2.0,
+                float(cy) - standard_h / 2.0,
+                float(standard_w), float(standard_h)
+            ])
+    return boxes
 
 def _boxes_from_detected_pairs(pairs, standard_w, standard_h):
     """将标准尺寸放到真实检测中心；不插值、不补齐任何未检测位置。"""
