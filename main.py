@@ -482,95 +482,38 @@ def _find_photo_frame_bounds(img_bgr):
     return int(top), int(h - right), int(bottom), int(h - left)
 
 
-def detect_reference_white_holes(reference_bgr):
-    """参考图专用：直接识别白色圆角矩形齿孔，不要求去色罩。"""
-    if reference_bgr is None:
-        return [], {"reason": "参考照片为空"}
-    bounds = _find_photo_frame_bounds(reference_bgr)
-    if bounds is None:
-        return [], {"reason": "无法可靠定位参考照片的画面边界"}
-
-    h, w = reference_bgr.shape[:2]
-    long_edge = float(max(h, w))
+def copy_reference_white_holes(reference_bgr, target_bgr):
+    """Copy the exact white sprocket-hole pixels at identical coordinates."""
+    if reference_bgr is None or target_bgr is None:
+        return None, [], "Reference or target image is empty"
+    if reference_bgr.shape[:2] != target_bgr.shape[:2]:
+        reason = "Image dimensions differ: reference {}x{}, target {}x{}. Exact copying requires identical dimensions.".format(
+            reference_bgr.shape[1], reference_bgr.shape[0],
+            target_bgr.shape[1], target_bgr.shape[0])
+        return None, [], reason
     gray = cv2.cvtColor(reference_bgr, cv2.COLOR_BGR2GRAY)
     hsv = cv2.cvtColor(reference_bgr, cv2.COLOR_BGR2HSV)
-    white = ((gray >= 205) & (hsv[:, :, 1] <= 100)).astype(np.uint8)
+    white = ((gray >= 220) & (hsv[:, :, 1] <= 90)).astype(np.uint8)
     count, labels, stats, centers = cv2.connectedComponentsWithStats(white, 8)
-
-    bx0, by0, bx1, by1 = bounds
-    candidates = []
+    long_edge = float(max(reference_bgr.shape[:2]))
+    selected = []
     for i in range(1, count):
         x, y, bw, bh, area = [int(v) for v in stats[i]]
         ratio = bw / float(max(1, bh))
-        if not (0.040 * long_edge <= bw <= 0.065 * long_edge):
-            continue
-        if not (0.060 * long_edge <= bh <= 0.090 * long_edge):
-            continue
-        if not (0.58 <= ratio <= 0.82) or area < bw * bh * 0.68:
-            continue
-        cx, cy = centers[i]
-        if not (cy < by0 or cy > by1):
-            continue
-        candidates.append((float(cx), float(cy), x, y, bw, bh))
-
-    if len(candidates) != 16:
-        return [], {"reason": f"白色矩形齿孔应为 16 个，实际检测到 {len(candidates)} 个"}
-    candidates.sort(key=lambda p: p[1])
-    top_row, bottom_row = candidates[:8], candidates[8:]
-    rows = []
-    for row in (top_row, bottom_row):
-        row.sort(key=lambda p: p[0])
-        xs = np.asarray([p[0] for p in row], dtype=np.float32)
-        ys = np.asarray([p[1] for p in row], dtype=np.float32)
-        gaps = np.diff(xs)
-        pitch = float(np.median(gaps))
-        if np.any(gaps <= 0) or np.sqrt(np.mean((gaps - pitch) ** 2)) > pitch * 0.04:
-            return [], {"reason": "白色齿孔中心点间距不均匀"}
-        slope, intercept = np.polyfit(xs, ys, 1)
-        line_rms = float(np.sqrt(np.mean((ys - (slope * xs + intercept)) ** 2)))
-        if line_rms > max(3.0, long_edge * 0.002):
-            return [], {"reason": "白色齿孔中心点不在同一条直线上"}
-        rows.append(row)
-
+        if (0.040 * long_edge <= bw <= 0.065 * long_edge
+                and 0.060 * long_edge <= bh <= 0.090 * long_edge
+                and 0.58 <= ratio <= 0.82 and area >= bw * bh * 0.60):
+            selected.append(i)
+    if len(selected) != 16:
+        return None, [], "Found {} white sprocket holes; expected 16".format(len(selected))
+    exact_mask = np.isin(labels, selected).astype(np.uint8) * 255
     boxes = []
-    for upper, lower in zip(rows[0], rows[1]):
-        for p in (upper, lower):
-            boxes.append([float(p[2]), float(p[3]), float(p[4]), float(p[5])])
-    return boxes, {"count": 16, "photo_bounds": bounds, "threshold": 205}
+    for i in selected:
+        x, y, bw, bh, area = [int(v) for v in stats[i]]
+        boxes.append([float(x), float(y), float(bw), float(bh)])
+    return exact_mask, boxes, "Copied 16 sprocket holes at original pixel positions"
 
 
-def map_reference_boxes(reference_bgr, target_bgr, reference_boxes):
-    """依据两张照片的画面矩形边界做比例映射，不使用 SIFT/ORB 画面特征。"""
-    if reference_bgr is None or target_bgr is None or len(reference_boxes) != 16:
-        return [], {"reason": "参考照片必须先识别出完整的 16 个白色齿孔"}
-    ref_bounds = _find_photo_frame_bounds(reference_bgr)
-    dst_bounds = _find_photo_frame_bounds(target_bgr)
-    if ref_bounds is None or dst_bounds is None:
-        return [], {"reason": "无法同时定位参考照片和当前照片的画面边界"}
-
-    rx0, ry0, rx1, ry1 = ref_bounds
-    tx0, ty0, tx1, ty1 = dst_bounds
-    sx = (tx1 - tx0) / float(rx1 - rx0)
-    sy = (ty1 - ty0) / float(ry1 - ry0)
-    if not (0.5 <= sx <= 2.0 and 0.5 <= sy <= 2.0):
-        return [], {"reason": "两张照片的画面尺寸差异过大，无法安全映射"}
-
-    th, tw = target_bgr.shape[:2]
-    mapped = []
-    for x, y, bw, bh in reference_boxes:
-        x0 = tx0 + (float(x) - rx0) * sx
-        y0 = ty0 + (float(y) - ry0) * sy
-        nw, nh = float(bw) * sx, float(bh) * sy
-        if x0 < 0 or y0 < 0 or x0 + nw > tw or y0 + nh > th:
-            return [], {"reason": "部分齿孔映射到当前照片画面之外"}
-        mapped.append([x0, y0, nw, nh])
-    return mapped, {
-        "method": "photo_frame_bounds",
-        "reference_bounds": ref_bounds,
-        "target_bounds": dst_bounds,
-        "scale_x": float(sx),
-        "scale_y": float(sy)
-    }
 
 
 # ---------------- GUI ----------------
