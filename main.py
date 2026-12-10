@@ -454,9 +454,11 @@ def _find_photo_frame_bounds(img_bgr):
         # GaussianBlur 使用镜像边界，避免卷积零填充把画面左/上边界误判到边缘外。
         return cv2.GaussianBlur(profile.reshape(-1, 1), (1, 31), 0).ravel()
 
-    row_profile = smooth(gray[:, int(W * 0.20):int(W * 0.80)].mean(axis=1))
+    # 用中位数投影而不是平均值，避免一排白色齿孔占据部分宽度时
+    # 把齿孔上下边缘误判成照片主体边界。
+    row_profile = smooth(np.median(gray[:, int(W * 0.05):int(W * 0.95)], axis=1))
     row_grad = np.gradient(row_profile)
-    col_profile = smooth(gray[int(H * 0.30):int(H * 0.70), :].mean(axis=0))
+    col_profile = smooth(np.median(gray[int(H * 0.05):int(H * 0.95), :], axis=0))
     col_grad = np.gradient(col_profile)
 
     def strongest(grad, lo, hi, sign):
@@ -467,29 +469,8 @@ def _find_photo_frame_bounds(img_bgr):
         idx = lo + int(np.argmax(values))
         return idx, float(values.max())
 
-    # 若当前图本身也有白色齿孔，先找出齿孔所在的上下带，
-    # 再把它们排除在照片边界搜索区之外，避免把孔边缘误认为照片边缘。
-    hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
-    bright = ((gray >= 205) & (hsv[:, :, 1] <= 100)).astype(np.uint8)
-    n_comp, comp_labels, comp_stats, comp_centers = cv2.connectedComponentsWithStats(bright, 8)
-    top_hole_bottoms, bottom_hole_tops = [], []
-    long_edge = float(max(H, W))
-    for ci in range(1, n_comp):
-        cx, cy = comp_centers[ci]
-        xx, yy, ww, hh, area = [int(v) for v in comp_stats[ci]]
-        aspect = ww / float(max(1, hh))
-        if (0.040 * long_edge <= ww <= 0.065 * long_edge
-                and 0.060 * long_edge <= hh <= 0.090 * long_edge
-                and 0.58 <= aspect <= 0.82 and area >= ww * hh * 0.68):
-            if cy < H * 0.5:
-                top_hole_bottoms.append(yy + hh)
-            else:
-                bottom_hole_tops.append(yy)
-
-    top_lo = max(H * 0.08, max(top_hole_bottoms) if len(top_hole_bottoms) >= 4 else H * 0.08)
-    bottom_hi = min(H * 0.86, min(bottom_hole_tops) if len(bottom_hole_tops) >= 4 else H * 0.86)
-    top, ts = strongest(row_grad, top_lo, H * 0.35, -1)
-    bottom, bs = strongest(row_grad, H * 0.70, bottom_hi, 1)
+    top, ts = strongest(row_grad, H * 0.08, H * 0.35, -1)
+    bottom, bs = strongest(row_grad, H * 0.70, H * 0.94, 1)
     left, ls = strongest(col_grad, W * 0.00, W * 0.20, -1)
     right, rs = strongest(col_grad, W * 0.80, W * 1.00, 1)
     if None in (top, bottom, left, right) or min(ts, bs, ls, rs) < 0.35:
