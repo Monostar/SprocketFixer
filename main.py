@@ -328,12 +328,16 @@ def _detect_horizontal_film(img_bgr, bounds=None):
     energy = _contrast_energy(img_bgr)
 
     # 仅搜索紧贴照片边缘的片基窄带，远离顶部型号文字和底部条码。
-    margin = max(2, int(photo_h * 0.0015))
-    band = max(45, int(photo_h * 0.08))
-    top_start = max(0, by0 - band)
-    top_end = max(top_start + 12, by0 - margin)
-    bottom_start = min(h - 12, by1 + margin)
-    bottom_end = min(h, by1 + band)
+    # 避开照片边界本身的强边缘：上排孔痕位于上片基中段；
+    # 下排孔痕紧邻照片外侧，且必须在底部印字/条码之前。
+    top_band = max(35, int(photo_h * 0.085))
+    top_gap = max(10, int(photo_h * 0.03))
+    bottom_gap = max(2, int(photo_h * 0.0015))
+    bottom_band = max(35, int(photo_h * 0.04))
+    top_start = max(0, by0 - top_band)
+    top_end = max(top_start + 12, by0 - top_gap)
+    bottom_start = min(h - 12, by1 + bottom_gap)
+    bottom_end = min(h, by1 + bottom_band)
 
     top = _fit_eight_centers(energy, top_start, top_end)
     bottom = _fit_eight_centers(energy, bottom_start, bottom_end)
