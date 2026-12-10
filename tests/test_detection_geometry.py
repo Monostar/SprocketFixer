@@ -147,3 +147,37 @@ def test_reference_mapping_uses_photo_bounds_not_scene_features():
     assert abs(info["scale_x"] - 1.2) < 0.02
     assert abs(info["scale_y"] - 1.2) < 0.02
     assert np.allclose(np.asarray(mapped), np.asarray(boxes) * 1.2, atol=3.0)
+
+
+def test_reference_white_holes_are_copied_pixel_for_pixel_without_mapping():
+    import cv2
+    from main import copy_reference_white_holes
+
+    reference = np.zeros((900, 1000, 3), dtype=np.uint8)
+    reference[:] = (0, 120, 240)
+    for row_y in (70, 830):
+        for i in range(8):
+            cx = 100 + i * 110
+            cv2.rectangle(reference, (cx - 26, row_y - 36),
+                          (cx + 26, row_y + 36), (255, 255, 255), -1)
+
+    target = np.full_like(reference, (30, 40, 50))
+    mask, boxes, reason = copy_reference_white_holes(reference, target)
+    assert mask is not None, reason
+    assert len(boxes) == 16
+    expected = (cv2.cvtColor(reference, cv2.COLOR_BGR2GRAY) >= 220).astype(np.uint8) * 255
+    assert np.array_equal(mask, expected)
+    result = target.copy()
+    result[mask > 0] = 255
+    assert np.all(result[mask > 0] == 255)
+    assert np.array_equal(result[mask == 0], target[mask == 0])
+
+
+def test_reference_white_hole_copy_rejects_different_image_dimensions():
+    from main import copy_reference_white_holes
+
+    reference = np.zeros((900, 1000, 3), dtype=np.uint8)
+    target = np.zeros((901, 1000, 3), dtype=np.uint8)
+    mask, boxes, reason = copy_reference_white_holes(reference, target)
+    assert mask is None
+    assert "dimensions differ" in reason
