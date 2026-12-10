@@ -144,19 +144,35 @@ def _enhance_film_edges(gray):
     return enhanced, edges
 
 
-def _row_is_consistent(points, max_residual):
-    """检查候选中心是否沿一条近似直线排列，排除孤立的纵向错位误检。"""
+def _filter_row_points(points, max_residual):
+    """
+    用候选之间的中位斜率估计胶片边缘走向，剔除偏离该行的文字/灰尘候选。
+    不生成新点，只返回输入候选中的真实位置。
+    """
     if len(points) < 4:
-        return False
+        return []
     xs = np.asarray([p[1] for p in points], dtype=np.float32)
     ys = np.asarray([p[2] for p in points], dtype=np.float32)
-    if float(np.ptp(xs)) < 1:
-        return False
-    slope, intercept = np.polyfit(xs, ys, 1)
+    slopes = []
+    for i in range(len(xs)):
+        dx = xs[i + 1:] - xs[i]
+        valid = np.abs(dx) > 1
+        if np.any(valid):
+            slopes.extend(((ys[i + 1:][valid] - ys[i]) / dx[valid]).tolist())
+    if not slopes:
+        return []
+    slope = float(np.median(slopes))
+    intercept = float(np.median(ys - slope * xs))
     residual = np.abs(ys - (slope * xs + intercept))
-    return float(np.median(residual)) <= max_residual and float(
-        np.percentile(residual, 90)
-    ) <= max_residual * 2.0
+    inliers = [points[i] for i in range(len(points)) if residual[i] <= max_residual]
+    if len(inliers) < 4:
+        return []
+    return sorted(inliers, key=lambda p: p[1])
+
+
+def _row_is_consistent(points, max_residual):
+    """兼容测试与调用：判断是否至少存在四个同排真实候选。"""
+    return len(_filter_row_points(points, max_residual)) >= 4
 
 
 def _template_peaks(edge_map, template, y_start, y_end, min_score=0.085,
@@ -276,9 +292,9 @@ def _detect_horizontal_film(img_bgr, bounds=None):
         # 上下两排必须各自符合胶片边缘的连续走向；不能让单个文字/灰尘候选
         # 因为横向间距碰巧正确就混入齿孔序列。
         row_tolerance = max(4.0, standard_h * 0.22)
-        if not _row_is_consistent(top, row_tolerance):
-            continue
-        if not _row_is_consistent(bottom, row_tolerance):
+        top = _filter_row_points(top, row_tolerance)
+        bottom = _filter_row_points(bottom, row_tolerance)
+        if len(top) < 4 or len(bottom) < 4:
             continue
 
         pairs = []
@@ -573,6 +589,7 @@ class App:
             return
         raw = detect_holes(self.img)
         self.boxes = complete_grid(raw, self.img.shape)
+        self.history = []
 
         if self.boxes:
             arr = np.array(self.boxes)
