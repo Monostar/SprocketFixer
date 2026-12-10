@@ -397,11 +397,17 @@ def _detect_horizontal_film(img_bgr, bounds=None):
 
     # 原图的微弱亮痕在极暗片基上可能只有 1-3 灰阶；
     # 使用原图连通域保留实际证据，增强图用于辅助阈值候选复核。
-    top_components = _component_tracks(gray, top_y0, top_y1)
+    top_raw_components = _component_tracks(gray, top_y0, top_y1)
+    # CLAHE + 背景高通会把黑色片基上 1-2 灰阶的痕迹拉开；
+    # 只把增强图用于候选发现，最终中心仍回到原图对应坐标。
+    top_enhanced_components = _component_tracks(enhanced_gray, top_y0, top_y1)
     bottom_components = _component_tracks(gray, bottom_y0, bottom_y1)
 
-    top_groups = _cluster_components_by_y(top_components, 12.0)
-    top_group = max(top_groups, key=len) if top_groups else []
+    enhanced_groups = _cluster_components_by_y(top_enhanced_components, 12.0)
+    raw_groups = _cluster_components_by_y(top_raw_components, 12.0)
+    enhanced_group = max(enhanced_groups, key=len) if enhanced_groups else []
+    raw_group = max(raw_groups, key=len) if raw_groups else []
+    top_group = enhanced_group if len(enhanced_group) >= 4 else raw_group
     top_points = [(float(c[2]), c[0], c[1]) for c in top_group]
     top_points = _periodic_component_row(top_points, pitch_min, pitch_max)
 
