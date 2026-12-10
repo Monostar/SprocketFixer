@@ -451,8 +451,8 @@ def _find_photo_frame_bounds(img_bgr):
     gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY).astype(np.float32)
 
     def smooth(profile):
-        k = 31
-        return np.convolve(profile, np.ones(k, np.float32) / k, mode="same")
+        # GaussianBlur 使用镜像边界，避免卷积零填充把画面左/上边界误判到边缘外。
+        return cv2.GaussianBlur(profile.reshape(-1, 1), (1, 31), 0).ravel()
 
     row_profile = smooth(gray[:, int(W * 0.20):int(W * 0.80)].mean(axis=1))
     row_grad = np.gradient(row_profile)
