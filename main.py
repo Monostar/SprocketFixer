@@ -739,15 +739,16 @@ class App:
             base = apply_white(self.img, mask)
 
         disp = cv2.resize(base, (dw, dh), interpolation=cv2.INTER_AREA)
-        for x, y, bw, bh in self.boxes:
-            p1 = (int(x * self.scale), int(y * self.scale))
-            p2 = (int((x + bw) * self.scale), int((y + bh) * self.scale))
-            cv2.rectangle(disp, p1, p2, (0, 80, 255), 1)
-            # 绿色实心点标记由齿孔边缘匹配得到的中心，便于人工检查定位偏差。
-            center = (int(round((x + bw / 2.0) * self.scale)),
-                      int(round((y + bh / 2.0) * self.scale)))
-            cv2.circle(disp, center, 5, (0, 0, 0), -1)
-            cv2.circle(disp, center, 3, (0, 255, 0), -1)
+        # 参考照片模式直接使用原始白色像素掩膜，不再画推算的矩形框或中心点。
+        if self.reference_mask is None:
+            for x, y, bw, bh in self.boxes:
+                p1 = (int(x * self.scale), int(y * self.scale))
+                p2 = (int((x + bw) * self.scale), int((y + bh) * self.scale))
+                cv2.rectangle(disp, p1, p2, (0, 80, 255), 1)
+                center = (int(round((x + bw / 2.0) * self.scale)),
+                          int(round((y + bh / 2.0) * self.scale)))
+                cv2.circle(disp, center, 5, (0, 0, 0), -1)
+                cv2.circle(disp, center, 3, (0, 255, 0), -1)
 
         rgb = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
         self.photo = ImageTk.PhotoImage(Image.fromarray(rgb))
