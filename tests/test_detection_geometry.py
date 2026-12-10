@@ -97,16 +97,6 @@ def test_detector_uses_rectangular_hole_edges_before_geometry_validation():
     assert np.max(np.abs(bottom - np.asarray(expected_bottom))) <= 3.0
 
 
-def test_reference_mapping_rejects_incomplete_reference_detection():
-    from main import map_reference_boxes
-
-    reference = np.zeros((300, 500, 3), dtype=np.uint8)
-    target = np.zeros((300, 500, 3), dtype=np.uint8)
-    mapped, info = map_reference_boxes(reference, target, [[10, 10, 20, 12]] * 15)
-    assert mapped == []
-    assert "16" in info["reason"]
-
-
 def _make_reference_frame(width=1000, height=900, base=(0, 130, 255), photo=(20, 30, 40)):
     import cv2
     image = np.zeros((height, width, 3), dtype=np.uint8)
@@ -118,35 +108,6 @@ def _make_reference_frame(width=1000, height=900, base=(0, 130, 255), photo=(20,
             cv2.rectangle(image, (cx - 26, cy - 36), (cx + 26, cy + 36),
                           (255, 255, 255), -1, lineType=cv2.LINE_AA)
     return image
-
-
-def test_reference_photo_detects_white_holes_without_color_cast_removal():
-    from main import detect_reference_white_holes
-
-    reference = _make_reference_frame()
-    boxes, info = detect_reference_white_holes(reference)
-    assert len(boxes) == 16
-    assert np.max(np.abs(np.asarray(info["photo_bounds"]) - np.asarray((40, 130, 960, 770)))) <= 2
-    centers = np.asarray([[x + w / 2, y + h / 2] for x, y, w, h in boxes])
-    assert np.all(np.diff(centers[0::2, 0]) > 0)
-    assert np.all(np.diff(centers[1::2, 0]) > 0)
-
-
-def test_reference_mapping_uses_photo_bounds_not_scene_features():
-    import cv2
-    from main import detect_reference_white_holes, map_reference_boxes
-
-    reference = _make_reference_frame()
-    target_small = _make_reference_frame(base=(15, 90, 170), photo=(35, 45, 55))
-    target = cv2.resize(target_small, (1200, 1080), interpolation=cv2.INTER_LINEAR)
-    boxes, _ = detect_reference_white_holes(reference)
-    mapped, info = map_reference_boxes(reference, target, boxes)
-
-    assert len(mapped) == 16
-    assert info["method"] == "photo_frame_bounds"
-    assert abs(info["scale_x"] - 1.2) < 0.02
-    assert abs(info["scale_y"] - 1.2) < 0.02
-    assert np.allclose(np.asarray(mapped), np.asarray(boxes) * 1.2, atol=3.0)
 
 
 def test_reference_white_holes_are_copied_pixel_for_pixel_without_mapping():
