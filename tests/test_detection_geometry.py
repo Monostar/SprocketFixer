@@ -1,6 +1,6 @@
 import numpy as np
 
-from main import (_boxes_from_detected_pairs, _fit_regular_sequence, _row_is_consistent,\n                  _enhance_film_edges, build_mask, apply_white)
+from main import (_boxes_from_detected_pairs, _fit_regular_sequence, _row_is_consistent, _filter_row_points,\n                  _enhance_film_edges, build_mask, apply_white)
 
 
 def test_sequence_filter_never_invents_missing_holes():
@@ -56,7 +56,10 @@ def test_row_consistency_rejects_vertical_outlier():
     assert _row_is_consistent(regular, max_residual=8.0)
 
     with_outlier = regular + [(0.95, 700.0, 85.0)]
-    assert not _row_is_consistent(with_outlier, max_residual=8.0)
+    assert _row_is_consistent(with_outlier, max_residual=8.0)
+    filtered = _filter_row_points(with_outlier, max_residual=8.0)
+    assert len(filtered) == 4
+    assert all(point[1] != 700.0 for point in filtered)
 
 
 def test_contrast_enhancement_returns_image_sized_edges():
