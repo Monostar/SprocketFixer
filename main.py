@@ -114,66 +114,6 @@ def _rounded_rect_ring(width, height, radius, thickness):
     return ring
 
 
-
-def _enhance_film_edges(gray):
-    """
-    增强低反差片基上的微弱齿孔信号：
-    CLAHE 拉开局部层次，背景估计消除缓慢亮度漂移，
-    同时保留亮/暗两种极性的局部结构。
-    返回增强灰度图和边缘图；增强图仅用于检测，不参与最终输出。
-    """
-    clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
-    sigma = max(9.0, min(gray.shape[:2]) * 0.025)
-    background = cv2.GaussianBlur(clahe, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    bright = cv2.subtract(clahe, background)
-    dark = cv2.subtract(background, clahe)
-    local_contrast = cv2.max(bright, dark)
-
-    # 将极弱信号拉伸，但以百分位限制极端划痕/高光对动态范围的支配。
-    lo, hi = np.percentile(local_contrast, (1.0, 99.7))
-    if hi <= lo:
-        normalized = clahe
-    else:
-        normalized = np.clip(
-            (local_contrast.astype(np.float32) - lo) * 255.0 / (hi - lo),
-            0, 255
-        ).astype(np.uint8)
-    enhanced = cv2.addWeighted(clahe, 0.35, normalized, 0.65, 0)
-    edges = cv2.Canny(enhanced, 18, 55)
-    return enhanced, edges
-
-
-def _filter_row_points(points, max_residual):
-    """
-    用候选之间的中位斜率估计胶片边缘走向，剔除偏离该行的文字/灰尘候选。
-    不生成新点，只返回输入候选中的真实位置。
-    """
-    if len(points) < 4:
-        return []
-    xs = np.asarray([p[1] for p in points], dtype=np.float32)
-    ys = np.asarray([p[2] for p in points], dtype=np.float32)
-    slopes = []
-    for i in range(len(xs)):
-        dx = xs[i + 1:] - xs[i]
-        valid = np.abs(dx) > 1
-        if np.any(valid):
-            slopes.extend(((ys[i + 1:][valid] - ys[i]) / dx[valid]).tolist())
-    if not slopes:
-        return []
-    slope = float(np.median(slopes))
-    intercept = float(np.median(ys - slope * xs))
-    residual = np.abs(ys - (slope * xs + intercept))
-    inliers = [points[i] for i in range(len(points)) if residual[i] <= max_residual]
-    if len(inliers) < 4:
-        return []
-    return sorted(inliers, key=lambda p: p[1])
-
-
-def _row_is_consistent(points, max_residual):
-    """兼容测试与调用：判断是否至少存在四个同排真实候选。"""
-    return len(_filter_row_points(points, max_residual)) >= 4
-
-
 def _template_peaks(edge_map, template, y_start, y_end, min_score=0.085,
                     min_separation=0):
     th, tw = template.shape[:2]
@@ -244,226 +184,102 @@ def _fit_regular_sequence(points, pitch_min, pitch_max, tolerance):
     return inlier_points, float(pitch), keys, residual
 
 
-def _box_contrast_map(gray, box_w, box_h):
-    """
-    不使用齿孔模板。计算标准孔框内部与外围片基环带的亮度差，
-    并以局部噪声尺度归一化。返回双极性对比度图。
-    """
-    box_w, box_h = max(8, int(box_w)), max(8, int(box_h))
-    inner = cv2.boxFilter(gray.astype(np.float32), -1, (box_w, box_h),
-                          normalize=True, borderType=cv2.BORDER_REPLICATE)
-    outer_w, outer_h = int(box_w * 1.55), int(box_h * 1.55)
-    outer = cv2.boxFilter(gray.astype(np.float32), -1, (outer_w, outer_h),
-                          normalize=True, borderType=cv2.BORDER_REPLICATE)
-    contrast = np.abs(inner - outer)
-    local_noise = cv2.GaussianBlur(np.abs(gray.astype(np.float32) - outer),
-                                   (0, 0), sigmaX=max(2.0, box_w * 0.12))
-    score = contrast / (local_noise + 2.0)
-    return score, inner - outer
-
-
-def _find_row_candidates(gray, center_min, center_max, box_w, box_h, max_candidates=36):
-    """在靠近照片边界的窄片基带内找局部反差峰，不使用固定矩形模板。"""
-    score, signed = _box_contrast_map(gray, box_w, box_h)
-    y0 = max(box_h // 2, int(center_min))
-    y1 = min(gray.shape[0] - box_h // 2, int(center_max))
-    if y1 <= y0:
-        return []
-    region = score[y0:y1 + 1, :]
-    # 局部峰值抑制，避免同一齿孔产生大量相邻候选。
-    radius_x = max(5, box_w // 3)
-    radius_y = max(5, box_h // 3)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,
-                                       (radius_x * 2 + 1, radius_y * 2 + 1))
-    peaks = cv2.dilate(region, kernel)
-    vals = region[(region > 0) & np.isfinite(region)]
-    if vals.size == 0:
-        return []
-    # 采用该片基窄带自身的分布定阈值，避免全图文字/照片控制动态范围。
-    threshold = max(float(np.percentile(vals, 99.5)), 0.22)
-    yy, xx = np.where((region >= peaks - 1e-5) & (region >= threshold))
-    found = []
-    for y, x in zip(yy, xx):
-        found.append((float(score[y + y0, x]), float(x), float(y + y0),
-                      float(signed[y + y0, x])))
-    found.sort(key=lambda p: p[0], reverse=True)
-    selected = []
-    for p in found:
-        if all(np.hypot((p[1] - q[1]) / max(1, box_w),
-                        (p[2] - q[2]) / max(1, box_h)) > 0.72 for q in selected):
-            selected.append(p)
-        if len(selected) >= max_candidates:
-            break
-    return selected
-
-
-def _component_tracks(gray, y0, y1, threshold=None):
-    """
-    从黑色片基中提取微弱的亮点/短划痕连通域。
-    不预设齿孔轮廓；只保留尺寸很小的局部反差点供后续排列分析。
-    """
-    y0 = max(0, int(y0))
-    y1 = min(gray.shape[0], int(y1))
-    if y1 <= y0:
-        return []
-    roi = gray[y0:y1, :]
-    if threshold is None:
-        median = float(np.median(roi))
-        mad = float(np.median(np.abs(roi.astype(np.float32) - median)))
-        threshold = max(1.0, median + max(0.8, 2.5 * 1.4826 * mad))
-    binary = (roi > threshold).astype(np.uint8)
-    count, labels, stats, centers = cv2.connectedComponentsWithStats(binary, 8)
-    components = []
-    for i in range(1, count):
-        x, y, width, height, area = stats[i]
-        if 2 <= width <= 14 and 4 <= height <= 22 and area >= 8:
-            components.append((
-                float(centers[i][0]),
-                float(centers[i][1] + y0),
-                int(area), int(width), int(height)
-            ))
-    return components
-
-
-def _cluster_components_by_y(components, tolerance=12.0):
-    """按纵向位置聚类，区分同一排齿孔留下的上下边缘亮痕。"""
-    groups = []
-    for component in sorted(components, key=lambda item: item[1]):
-        if not groups:
-            groups.append([component])
-            continue
-        center_y = float(np.median([item[1] for item in groups[-1]]))
-        if abs(component[1] - center_y) <= tolerance:
-            groups[-1].append(component)
-        else:
-            groups.append([component])
-    return groups
-
-
-def _periodic_component_row(points, pitch_min, pitch_max):
-    """只接受真实连通域中心；周期拟合用于剔除文字/灰尘，不生成缺失孔位。"""
-    if len(points) < 4:
-        return []
-    points = sorted(points, key=lambda item: item[1])
-    filtered = _filter_row_points(points, max(4.0, np.ptp([p[2] for p in points]) * 0.20 + 2.0))
-    if len(filtered) < 4:
-        return []
-    fitted = _fit_regular_sequence(filtered, pitch_min, pitch_max, 0.10)
-    if fitted is None:
-        return []
-    inliers, pitch, keys, residual = fitted
-    if len(inliers) < 4 or residual > 0.075:
-        return []
-    return sorted(inliers, key=lambda item: item[1])
-
-
-def _standard_hole_size(shape):
-    """按胶片方向返回齿孔尺寸；长边沿胶片长边方向。"""
-    h, w = shape[:2]
-    long_edge = float(max(h, w))
-    long_side = max(12, int(round(long_edge * 0.0732)))
-    short_side = max(12, int(round(long_edge * 0.0527)))
-    return (long_side, short_side) if w >= h else (short_side, long_side)
-
-
 def _detect_horizontal_film(img_bgr, bounds=None):
     """
-    利用这类翻拍图中真实齿孔留下的微弱边缘亮痕：
-    - 上下片基分别检测，不把一侧坐标复制到另一侧；
-    - 下侧若出现同一 x 位置、相隔约 45-90px 的两条边缘亮痕，
-      将其视为同一孔的双边证据；
-    - 横向节距只用于验证实际候选，不插值、不补造任何孔位。
+    在统一的横向胶片坐标中检测上下两排齿孔。
+    齿孔标准尺寸由扫描图长边比例决定；尺寸约束候选匹配，最终中心必须来自原图真实检测。
     """
     h, w = img_bgr.shape[:2]
-    # 横向胶片：孔的长轴沿 x 方向。
-    standard_w, standard_h = _standard_hole_size(img_bgr.shape)
-    if bounds is None:
-        return []
-    _, photo_top, _, photo_bottom = bounds
+    long_edge = float(max(h, w))
+    standard_w = max(12, int(round(long_edge * 0.0527)))
+    standard_h = max(12, int(round(long_edge * 0.0732)))
+
+    # 只在照片主体外侧的胶片边缘带搜索；边界不可靠时使用固定安全区域。
+    top_end = int(h * 0.16)
+    bottom_start = int(h * 0.78)
+    if bounds is not None:
+        _, by0, _, by1 = bounds
+        photo_h = max(1, by1 - by0)
+        if by0 > h * 0.08:
+            top_end = min(top_end, int(by0 + photo_h * 0.04))
+        if by1 < h * 0.92:
+            bottom_start = max(bottom_start, int(by1 - photo_h * 0.04))
+
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    enhanced = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8)).apply(gray)
+    edge = cv2.Canny(enhanced, 10, 30)
+    best = None
 
-    # 先做多尺度背景校正与局部对比度增强；组件定位仍回到原图坐标。
-    clahe = cv2.createCLAHE(clipLimit=2.8, tileGridSize=(8, 8)).apply(gray)
-    sigma = max(5.0, standard_h * 0.20)
-    background = cv2.GaussianBlur(clahe, (0, 0), sigmaX=sigma, sigmaY=sigma)
-    high_pass = cv2.addWeighted(clahe, 1.0, background, -1.0, 128)
-    enhanced = cv2.normalize(high_pass, None, 0, 255, cv2.NORM_MINMAX)
-    # 与原图低亮度微弱细节并联：增强图负责找局部结构，原图负责保真定位。
-    enhanced_gray = cv2.cvtColor(cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR),
-                                 cv2.COLOR_BGR2GRAY)
+    # 检测模板只允许小幅缩放；最终填白尺寸始终使用标准比例。
+    for scale_step in range(-4, 5):
+        scale = 1.0 + scale_step * 0.02
+        tw = max(12, int(round(standard_w * scale)))
+        th = max(12, int(round(standard_h * scale)))
+        template = _rounded_rect_ring(
+            tw, th, int(round(min(tw, th) * 0.25)),
+            max(1, int(round(min(tw, th) * 0.018)))
+        )
+        top = _template_peaks(
+            edge, template, 0, top_end,
+            min_score=0.085, min_separation=int(w * 0.045)
+        )
+        bottom = _template_peaks(
+            edge, template, bottom_start, h,
+            min_score=0.085, min_separation=int(w * 0.045)
+        )
+        if len(top) < 4 or len(bottom) < 4:
+            continue
 
-    pitch_min = standard_w * 1.55
-    pitch_max = standard_w * 1.80
-    half_h = standard_h // 2
-
-    # 避开顶部印字和底部条码：只搜索紧邻照片边界的片基带。
-    top_y0 = max(60, photo_top - int(standard_h * 1.65))
-    top_y1 = max(top_y0 + 1, photo_top - 1)
-    bottom_y0 = min(h - 1, photo_bottom + 1)
-    bottom_y1 = min(h, photo_bottom + int(standard_h * 1.10))
-
-    # 原图的微弱亮痕在极暗片基上可能只有 1-3 灰阶；
-    # 使用原图连通域保留实际证据，增强图用于辅助阈值候选复核。
-    top_raw_components = _component_tracks(gray, top_y0, top_y1)
-    # CLAHE + 背景高通会把黑色片基上 1-2 灰阶的痕迹拉开；
-    # 只把增强图用于候选发现，最终中心仍回到原图对应坐标。
-    top_enhanced_components = _component_tracks(enhanced_gray, top_y0, top_y1)
-    bottom_components = _component_tracks(gray, bottom_y0, bottom_y1)
-
-    enhanced_groups = _cluster_components_by_y(top_enhanced_components, 12.0)
-    raw_groups = _cluster_components_by_y(top_raw_components, 12.0)
-    enhanced_group = max(enhanced_groups, key=len) if enhanced_groups else []
-    raw_group = max(raw_groups, key=len) if raw_groups else []
-    top_group = enhanced_group if len(enhanced_group) >= 4 else raw_group
-    top_points = [(float(c[2]), c[0], c[1]) for c in top_group]
-    top_points = _periodic_component_row(top_points, pitch_min, pitch_max)
-
-    bottom_groups = _cluster_components_by_y(bottom_components, 12.0)
-    bottom_points = []
-    best_pair_score = -1
-    # 找两条纵向分离的平行亮痕轨道；每个 x 必须有真实的上下边缘证据。
-    for upper in bottom_groups:
-        for lower in bottom_groups:
-            delta_y = float(np.median([c[1] for c in lower]) -
-                            np.median([c[1] for c in upper]))
-            if not (45.0 <= delta_y <= 90.0):
+        pairs = []
+        used_bottom = set()
+        align_tol = max(8.0, standard_w * 0.35)
+        for a in top:
+            options = [
+                (abs(a[1] - b[1]), j, b)
+                for j, b in enumerate(bottom) if j not in used_bottom
+            ]
+            if not options:
                 continue
-            if len(upper) < 4 or len(lower) < 4:
-                continue
-            matches = []
-            used = set()
-            for a in upper:
-                options = [(abs(a[0] - b[0]), j, b)
-                           for j, b in enumerate(lower) if j not in used]
-                if not options:
-                    continue
-                distance, j, b = min(options, key=lambda item: item[0])
-                if distance <= 12.0:
-                    used.add(j)
-                    matches.append((
-                        float(min(a[2], b[2])),
-                        float((a[0] + b[0]) / 2.0),
-                        float((a[1] + b[1]) / 2.0)
-                    ))
-            if len(matches) >= 4 and len(matches) > best_pair_score:
-                best_pair_score = len(matches)
-                bottom_points = matches
+            distance, j, b = min(options, key=lambda item: item[0])
+            if distance <= align_tol:
+                used_bottom.add(j)
+                # 保留上下排各自的真实中心；平均 X 只用于周期性校验，
+                # 不能把一排的位置强行复制到另一排。
+                pairs.append((
+                    (a[0] + b[0]) / 2.0,
+                    (a[1] + b[1]) / 2.0,
+                    a[1], a[2], b[1], b[2]
+                ))
+        if len(pairs) < 4:
+            continue
 
-    if not bottom_points:
-        # 低质量扫描可能只保留一条边缘亮痕；仍要求至少四个周期性真实候选。
-        largest = max(bottom_groups, key=len) if bottom_groups else []
-        bottom_points = [(float(c[2]), c[0], c[1]) for c in largest]
-    bottom_points = _periodic_component_row(bottom_points, pitch_min, pitch_max)
+        pairs.sort(key=lambda item: item[1])
+        fitted = _fit_regular_sequence(
+            pairs,
+            pitch_min=standard_w * 1.8,
+            pitch_max=standard_w * 2.8,
+            tolerance=0.10
+        )
+        if fitted is None:
+            continue
+        inlier_pairs, pitch, keys, residual = fitted
+        if len(inlier_pairs) < 4 or residual > 0.075:
+            continue
 
-    boxes = []
-    for points in (top_points, bottom_points):
-        for _score, cx, cy in points:
-            boxes.append([
-                float(cx) - standard_w / 2.0,
-                float(cy) - standard_h / 2.0,
-                float(standard_w), float(standard_h)
-            ])
-    return boxes
+        average_score = float(np.mean([p[0] for p in inlier_pairs]))
+        score = len(inlier_pairs) * 10.0 + average_score * 5.0 - residual * 20.0
+        if best is None or score > best[0]:
+            best = (score, inlier_pairs, residual, pitch)
+
+    if best is None:
+        return []
+
+    _, inlier_pairs, residual, pitch = best
+
+    # 位置只取自原图中实际匹配到的上下排齿孔中心。
+    # 固定比例尺寸用于约束检测和生成填充框，不用于推算/补造位置。
+    return _boxes_from_detected_pairs(inlier_pairs, standard_w, standard_h)
+
 
 def _boxes_from_detected_pairs(pairs, standard_w, standard_h):
     """将标准尺寸放到真实检测中心；不插值、不补齐任何未检测位置。"""
@@ -551,13 +367,13 @@ class App:
         self.img = None
         self.path = None
         self.boxes = []
-        self.history = []
         self.scale = 1.0
         self.off_x = 0
         self.off_y = 0
         self.photo = None
         self.def_w, self.def_h = 40.0, 28.0
         self._job = None
+
         self._build_ui()
 
     # ---- UI ----
@@ -565,24 +381,25 @@ class App:
         top = tk.Frame(self.root, bg="#202020")
         top.pack(fill="x", padx=8, pady=6)
 
-        tk.Button(top, text="选择照片（可多选）", command=self.open_image,
-                  width=16).pack(side="left", padx=3)
+        tk.Button(top, text="打开图片", command=self.open_image,
+                  width=10).pack(side="left", padx=3)
         tk.Button(top, text="重新检测", command=self.redetect,
                   width=10).pack(side="left", padx=3)
         tk.Button(top, text="保存结果", command=self.save,
                   width=10).pack(side="left", padx=3)
-        tk.Button(top, text="撤销", command=self.undo_edit,
-                  width=8).pack(side="left", padx=3)
+        tk.Button(top, text="批量处理", command=self.batch_process,
+                  width=10).pack(side="left", padx=3)
 
         self.var_preview = tk.BooleanVar(value=False)
         tk.Checkbutton(top, text="预览白孔", variable=self.var_preview,
                        command=self.refresh, bg="#202020", fg="white",
-                       selectcolor="#404040", activebackground="#202020",
+                       selectcolor="#404040",
+                       activebackground="#202020",
                        activeforeground="white").pack(side="left", padx=10)
 
-        tk.Label(top, text="模式:", bg="#202020", fg="white").pack(side="left", padx=(14, 2))
+        tk.Label(top, text="模式:", bg="#202020", fg="white").pack(side="left", padx=(20, 2))
         self.mode = tk.StringVar(value="view")
-        for txt, val in (("浏览", "view"), ("手动点孔", "add"), ("删孔", "del")):
+        for txt, val in (("浏览", "view"), ("加孔", "add"), ("删孔", "del")):
             tk.Radiobutton(top, text=txt, value=val, variable=self.mode,
                            bg="#202020", fg="white", selectcolor="#404040",
                            activebackground="#202020",
@@ -593,11 +410,36 @@ class App:
         self.canvas.pack(padx=8, pady=4)
         self.canvas.bind("<Button-1>", self.on_canvas_click)
 
-        self.status_var = tk.StringVar(value="就绪：可选择单张或多张照片；单张支持手动校正")
-        tk.Label(self.root, textvariable=self.status_var, bg="#181818",
-                 fg="#eeeeee", anchor="w", padx=8,
-                 font=("Arial", 11)).pack(fill="x")
+        # 齿孔尺寸与圆角由胶片长边比例固定，不提供改变填白几何尺寸的滑块。
+        # 预览与保存共用同一套固定掩膜参数，避免显示和导出结果不一致。
 
+        self.status_var = tk.StringVar(value="就绪：请先打开一张已去色罩的翻拍图")
+        tk.Label(self.root, textvariable=self.status_var, bg="#181818",
+                 fg="#cccccc", anchor="w", padx=8).pack(fill="x")
+
+    # ---- 批量处理 ----
+    def batch_process(self):
+        paths = filedialog.askopenfilenames(
+            title="选择要批量处理的照片",
+            filetypes=[("图片", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp"),
+                       ("所有文件", "*.*")])
+        if not paths:
+            return
+        output_dir = filedialog.askdirectory(title="选择批量处理结果保存文件夹")
+        if not output_dir:
+            return
+
+        self.status_var.set(f"正在批量处理 {len(paths)} 张照片，请稍候…")
+        self.root.update_idletasks()
+        ok, failed = process_batch(paths, output_dir)
+        summary = f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张。\\n结果保存位置：{output_dir}"
+        if failed:
+            summary += "\\n\\n未成功处理的文件（可能未检测到足够的真实齿孔，或读写失败）：\\n"
+            summary += "\\n".join(os.path.basename(p) for p in failed[:15])
+            if len(failed) > 15:
+                summary += f"\\n另有 {len(failed) - 15} 个文件未列出。"
+        self.status_var.set(f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张")
+        messagebox.showinfo(APP_NAME, summary)
 
     # ---- 坐标映射 ----
     def _to_image(self, cx, cy):
@@ -605,42 +447,27 @@ class App:
 
     # ---- 打开 / 检测 ----
     def open_image(self):
-        paths = filedialog.askopenfilenames(
-            title="选择照片（可按住 Command 多选）",
+        path = filedialog.askopenfilename(
+            title="选择已去色罩的翻拍图",
             filetypes=[("图片", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp"),
                        ("所有文件", "*.*")])
-        if not paths:
+        if not path:
             return
-
-        # 单张照片进入交互式预览；多张照片直接进入批量处理流程。
-        if len(paths) > 1:
-            output_dir = filedialog.askdirectory(title=f"为 {len(paths)} 张照片选择结果保存位置")
-            if not output_dir:
-                self.status_var.set(f"已选择 {len(paths)} 张照片，已取消批量处理")
-                return
-            self.status_var.set(f"正在逐张识别并处理 {len(paths)} 张照片…")
-            self.root.update_idletasks()
-            ok, failed = process_batch(paths, output_dir)
-            summary = f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张。\n结果保存位置：{output_dir}"
-            if failed:
-                summary += "\n\n未成功处理的文件：\n"
-                summary += "\n".join(os.path.basename(p) for p in failed[:15])
-                if len(failed) > 15:
-                    summary += f"\n另有 {len(failed) - 15} 个文件未列出。"
-            self.status_var.set(f"批量处理完成 · 成功 {ok} 张 · 失败 {len(failed)} 张")
-            messagebox.showinfo(APP_NAME, summary)
-            return
-
-        path = paths[0]
         img = imread_u(path)
         if img is None:
             messagebox.showerror(APP_NAME, "无法读取该图片")
             return
         self.path = path
         self.img = img
-        self.def_w, self.def_h = _standard_hole_size(img.shape)
+        image_h, image_w = img.shape[:2]
+        long_edge = float(max(image_h, image_w))
+        if image_h > image_w:
+            self.def_w = long_edge * 0.0732
+            self.def_h = long_edge * 0.0527
+        else:
+            self.def_w = long_edge * 0.0527
+            self.def_h = long_edge * 0.0732
         self.boxes = []
-        self.history = []
         self.redetect()
 
     def redetect(self):
@@ -648,7 +475,6 @@ class App:
             return
         raw = detect_holes(self.img)
         self.boxes = complete_grid(raw, self.img.shape)
-        self.history = []
 
         if self.boxes:
             arr = np.array(self.boxes)
@@ -658,7 +484,7 @@ class App:
         self.refresh()
         if len(self.boxes) == 0:
             self.status_var.set(
-                "⚠ 自动识别没有达到可信度。可切换【手动点孔】，逐个点击真实齿孔中心；支持撤销。")
+                "⚠ 未检测到齿孔（齿孔与片基对比不足）。请切到【加孔】模式手动点击齿孔位置。")
         else:
             self.status_var.set(f"实际识别并通过排列校验：{len(self.boxes)} 个齿孔")
 
@@ -667,12 +493,10 @@ class App:
         if self.img is None:
             return
         h, w = self.img.shape[:2]
-        canvas_w = max(1, self.canvas.winfo_width())
-        canvas_h = max(1, self.canvas.winfo_height())
-        self.scale = min(canvas_w / float(w), canvas_h / float(h))
+        self.scale = min(CANVAS_W / float(w), CANVAS_H / float(h))
         dw, dh = int(w * self.scale), int(h * self.scale)
-        self.off_x = (canvas_w - dw) // 2
-        self.off_y = (canvas_h - dh) // 2
+        self.off_x = (CANVAS_W - dw) // 2
+        self.off_y = (CANVAS_H - dh) // 2
 
         base = self.img
         if self.var_preview.get() and self.boxes:
@@ -698,12 +522,8 @@ class App:
             return
         mode = self.mode.get()
         ix, iy = self._to_image(event.x, event.y)
-        image_h, image_w = self.img.shape[:2]
-        if not (0 <= ix < image_w and 0 <= iy < image_h):
-            return
         if mode == "add":
             w, h = self.def_w, self.def_h
-            self.history.append([b.copy() for b in self.boxes])
             self.boxes.append([ix - w / 2, iy - h / 2, w, h])
             self.status_var.set(f"已添加 1 个孔，当前共 {len(self.boxes)} 个")
             self.refresh()
@@ -716,18 +536,9 @@ class App:
             d = np.hypot(cxs - ix, cys - iy)
             i = int(np.argmin(d))
             if d[i] < max(arr[i, 2], arr[i, 3]) * 1.2:
-                self.history.append([b.copy() for b in self.boxes])
                 self.boxes.pop(i)
                 self.status_var.set(f"已删除 1 个孔，当前共 {len(self.boxes)} 个")
                 self.refresh()
-
-    def undo_edit(self):
-        if not self.history:
-            self.status_var.set("没有可撤销的手动修改")
-            return
-        self.boxes = self.history.pop()
-        self.status_var.set(f"已撤销上一步 · 当前共 {len(self.boxes)} 个齿孔")
-        self.refresh()
 
     # ---- 保存 ----
     def save(self):
@@ -801,7 +612,7 @@ def batch_mode(files):
         ok, failed = process_batch(files, output_dir)
         msg = f"批处理完成：成功 {ok} 张，失败 {len(failed)} 张"
         if failed:
-            msg += "\n" + "\n".join(os.path.basename(x) for x in failed[:15])
+            msg += "\\n" + "\\n".join(os.path.basename(x) for x in failed[:15])
         messagebox.showinfo(APP_NAME, msg)
     root.destroy()
 
