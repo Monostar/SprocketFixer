@@ -82,3 +82,14 @@ def test_contrast_detector_requires_two_rows_of_eight_real_signals():
     assert np.std(np.diff(bottom[:, 0])) < 4.0
     assert np.std(top[:, 1]) < 4.0
     assert np.std(bottom[:, 1]) < 5.0
+
+
+
+def test_reference_mapping_rejects_incomplete_reference_detection():
+    from main import map_reference_boxes
+
+    reference = np.zeros((300, 500, 3), dtype=np.uint8)
+    target = np.zeros((300, 500, 3), dtype=np.uint8)
+    mapped, info = map_reference_boxes(reference, target, [[10, 10, 20, 12]] * 15)
+    assert mapped == []
+    assert "16" in info["reason"]
