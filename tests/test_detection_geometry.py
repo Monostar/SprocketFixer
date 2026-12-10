@@ -160,3 +160,12 @@ def test_horizontal_detector_uses_both_edge_tracks_and_keeps_actual_centers():
     bottom = [x for x, y in centers if y > 1000]
     assert top == expected_x
     assert bottom == expected_x
+
+
+
+def test_standard_hole_size_follows_film_orientation():
+    from main import _standard_hole_size
+
+    # Landscape: long side runs horizontally; portrait: long side runs vertically.
+    assert _standard_hole_size((1843, 2048)) == (150, 108)
+    assert _standard_hole_size((2048, 1843)) == (108, 150)
