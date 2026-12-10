@@ -484,12 +484,12 @@ class App:
             self.status_var.set(f"正在逐张识别并处理 {len(paths)} 张照片…")
             self.root.update_idletasks()
             ok, failed = process_batch(paths, output_dir)
-            summary = f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张。\\n结果保存位置：{output_dir}"
+            summary = f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张。\n结果保存位置：{output_dir}"
             if failed:
-                summary += "\\n\\n未成功处理的文件：\\n"
-                summary += "\\n".join(os.path.basename(p) for p in failed[:15])
+                summary += "\n\n未成功处理的文件：\n"
+                summary += "\n".join(os.path.basename(p) for p in failed[:15])
                 if len(failed) > 15:
-                    summary += f"\\n另有 {len(failed) - 15} 个文件未列出。"
+                    summary += f"\n另有 {len(failed) - 15} 个文件未列出。"
             self.status_var.set(f"批量处理完成 · 成功 {ok} 张 · 失败 {len(failed)} 张")
             messagebox.showinfo(APP_NAME, summary)
             return
@@ -656,7 +656,7 @@ def batch_mode(files):
         ok, failed = process_batch(files, output_dir)
         msg = f"批处理完成：成功 {ok} 张，失败 {len(failed)} 张"
         if failed:
-            msg += "\\n" + "\\n".join(os.path.basename(x) for x in failed[:15])
+            msg += "\n" + "\n".join(os.path.basename(x) for x in failed[:15])
         messagebox.showinfo(APP_NAME, msg)
     root.destroy()
 
