@@ -441,6 +441,63 @@ def apply_white(img_bgr, mask, color=255):
     return out
 
 
+
+def map_reference_boxes(reference_bgr, target_bgr, reference_boxes):
+    """Map 16 reference sprocket boxes to the target image using feature matching."""
+    if reference_bgr is None or target_bgr is None or len(reference_boxes) != 16:
+        return [], {"reason": "参考照片必须先识别出完整的 16 个齿孔"}
+
+    ref_gray = cv2.cvtColor(reference_bgr, cv2.COLOR_BGR2GRAY)
+    dst_gray = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY)
+    try:
+        detector = cv2.SIFT_create(nfeatures=6000, contrastThreshold=0.015)
+        norm = cv2.NORM_L2
+    except Exception:
+        detector = cv2.ORB_create(nfeatures=8000, fastThreshold=7)
+        norm = cv2.NORM_HAMMING
+
+    kp1, des1 = detector.detectAndCompute(ref_gray, None)
+    kp2, des2 = detector.detectAndCompute(dst_gray, None)
+    if des1 is None or des2 is None or len(kp1) < 8 or len(kp2) < 8:
+        return [], {"reason": "两张照片缺少足够的共同画面特征"}
+
+    matcher = cv2.BFMatcher(norm)
+    pairs = matcher.knnMatch(des1, des2, k=2)
+    good = [m for pair in pairs if len(pair) == 2
+            for m, n in [pair] if m.distance < 0.72 * n.distance]
+    if len(good) < 10:
+        return [], {"reason": f"共同特征点不足（{len(good)} 个）"}
+
+    src = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+    dst = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    H, inlier_mask = cv2.findHomography(src, dst, cv2.RANSAC, 3.0,
+                                        maxIters=5000, confidence=0.999)
+    if H is None or inlier_mask is None:
+        return [], {"reason": "无法建立可靠的透视映射"}
+
+    inliers = int(inlier_mask.sum())
+    ratio = inliers / max(1, len(good))
+    if inliers < 8 or ratio < 0.30:
+        return [], {"reason": f"匹配几何不稳定（内点 {inliers}/{len(good)}）"}
+
+    th, tw = target_bgr.shape[:2]
+    mapped = []
+    for x, y, bw, bh in reference_boxes:
+        corners = np.float32([[x, y], [x + bw, y],
+                              [x + bw, y + bh], [x, y + bh]]).reshape(-1, 1, 2)
+        q = cv2.perspectiveTransform(corners, H).reshape(-1, 2)
+        if not np.isfinite(q).all():
+            return [], {"reason": "齿孔位置映射出现无效坐标"}
+        x0, y0 = q.min(axis=0)
+        x1, y1 = q.max(axis=0)
+        if x0 < 0 or y0 < 0 or x1 >= tw or y1 >= th or x1 <= x0 or y1 <= y0:
+            return [], {"reason": "部分齿孔映射到当前照片画面之外"}
+        mapped.append([float(x0), float(y0), float(x1-x0), float(y1-y0)])
+
+    return mapped, {"matches": len(good), "inliers": inliers,
+                    "inlier_ratio": float(ratio)}
+
+
 # ---------------- GUI ----------------
 class App:
     def __init__(self, root):
