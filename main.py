@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 APP_NAME = "SprocketFixer"
-CANVAS_W, CANVAS_H = 1040, 680
+CANVAS_W, CANVAS_H = 960, 640
 
 
 # ---------------- 文件读写（兼容中文路径） ----------------
@@ -280,7 +280,7 @@ def _find_row_candidates(gray, center_min, center_max, box_w, box_h, max_candida
     if vals.size == 0:
         return []
     # 采用该片基窄带自身的分布定阈值，避免全图文字/照片控制动态范围。
-    threshold = max(float(np.percentile(vals, 99.0)), 1.35)
+    threshold = max(float(np.percentile(vals, 99.5)), 0.22)
     yy, xx = np.where((region >= peaks - 1e-5) & (region >= threshold))
     found = []
     for y, x in zip(yy, xx):
