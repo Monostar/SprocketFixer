@@ -112,3 +112,23 @@ def test_contrast_candidates_do_not_depend_on_mark_polarity():
                           int(np.clip(90 + polarity, 0, 255)), -1)
         candidates = _find_row_candidates(source, 50, 110, 24, 32)
         assert len(candidates) >= 6
+
+
+
+def test_component_track_detection_keeps_only_real_periodic_marks():
+    import cv2
+    from main import _component_tracks, _cluster_components_by_y, _periodic_component_row
+
+    source = np.zeros((320, 2048), dtype=np.uint8)
+    expected = [172, 420, 665, 913, 1158, 1403, 1654, 1900]
+    for x in expected:
+        cv2.rectangle(source, (x - 3, 194), (x + 3, 200), 4, -1)
+    # Add isolated lettering-like marks that do not share the repeated row.
+    cv2.rectangle(source, (410, 235), (420, 239), 9, -1)
+    components = _component_tracks(source, 90, 270)
+    groups = _cluster_components_by_y(components, 12.0)
+    row = max(groups, key=len)
+    points = [(float(c[2]), c[0], c[1]) for c in row]
+    detected = _periodic_component_row(points, 150 * 1.55, 150 * 1.80)
+    detected_x = [round(p[1]) for p in detected]
+    assert detected_x == expected
