@@ -300,8 +300,11 @@ def _fit_eight_centers(energy, y_start, y_end):
     if x_rms > max(3.0, pitch_fit * 0.018) or y_rms > 5.0:
         return None
 
+    # 将 8 个实测候选投影到最佳直线/等间距模型上；
+    # 每个投影点都必须先通过上面的局部像素证据检查。
+    fitted_centers = np.column_stack((x_pred, y_pred)).astype(np.float32)
     return {
-        "centers": refined,
+        "centers": fitted_centers,
         "pitch": float(pitch_fit),
         "x_rms": x_rms,
         "y_rms": y_rms,
