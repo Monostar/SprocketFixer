@@ -10,6 +10,7 @@ import cv2
 from PIL import Image, ImageTk
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from lossless_compression import compress_batch
 
 APP_NAME = "SprocketFixer"
 CANVAS_W, CANVAS_H = 960, 640
@@ -552,6 +553,8 @@ class App:
                   width=10).pack(side="left", padx=3)
         tk.Button(top, text="批量处理", command=self.batch_process,
                   width=10).pack(side="left", padx=3)
+        tk.Button(top, text="无损压缩", command=self.lossless_compress,
+                  width=10).pack(side="left", padx=3)
 
         self.var_preview = tk.BooleanVar(value=False)
         tk.Checkbutton(top, text="预览白孔", variable=self.var_preview,
@@ -629,6 +632,51 @@ class App:
             if len(failed) > 15:
                 summary += f"\\n另有 {len(failed) - 15} 个文件未列出。"
         self.status_var.set(f"批量处理完成：成功 {ok} 张，失败 {len(failed)} 张")
+        messagebox.showinfo(APP_NAME, summary)
+
+    # ---- 照片无损压缩 ----
+    def lossless_compress(self):
+        paths = filedialog.askopenfilenames(
+            title="选择要无损压缩的照片（JPG / PNG）",
+            filetypes=[("支持无损压缩的照片", "*.jpg *.jpeg *.png"),
+                       ("所有文件", "*.*")])
+        if not paths:
+            return
+        output_dir = filedialog.askdirectory(title="选择压缩照片的保存文件夹")
+        if not output_dir:
+            return
+
+        self.status_var.set(f"正在无损压缩 {len(paths)} 张照片…")
+        self.root.update_idletasks()
+        succeeded, failed = compress_batch(paths, output_dir)
+
+        input_total = sum(item[2]["input_size"] for item in succeeded)
+        output_total = sum(item[2]["output_size"] for item in succeeded)
+        saved = input_total - output_total
+        percent = saved / input_total * 100.0 if input_total else 0.0
+
+        summary = (
+            f"无损压缩完成：成功 {len(succeeded)} 张，失败 {len(failed)} 张。\n"
+            f"原始总大小：{input_total / 1024 / 1024:.2f} MB\n"
+            f"输出总大小：{output_total / 1024 / 1024:.2f} MB\n"
+            f"节省空间：{saved / 1024 / 1024:.2f} MB（{percent:.1f}%）\n"
+            f"保存位置：{output_dir}\n\n"
+            "说明：不会缩小尺寸或降低画质。JPEG 保留原始压缩图像数据；"
+            "PNG 会进行无损重压缩，并逐像素核验。"
+        )
+        if failed:
+            summary += "\n\n处理失败：\n"
+            summary += "\n".join(
+                f"{os.path.basename(path)}：{reason}"
+                for path, reason in failed[:10]
+            )
+            if len(failed) > 10:
+                summary += f"\n另有 {len(failed) - 10} 个文件未列出。"
+
+        self.status_var.set(
+            f"无损压缩完成：成功 {len(succeeded)} 张，失败 {len(failed)} 张；"
+            f"节省 {saved / 1024 / 1024:.2f} MB"
+        )
         messagebox.showinfo(APP_NAME, summary)
 
     # ---- 辅助照片（自动检测失败时的备用路径） ----
