@@ -60,9 +60,9 @@ def test_contrast_detector_requires_two_rows_of_eight_real_signals():
     # 两排各 8 个弱信号：上排蓝紫色微弱痕迹，下排黄绿色微弱痕迹。
     for i in range(8):
         x = int(round(173 + i * 247.0))
-        cv2.line(image, (x - 2, 194), (x + 2, 197), (24, 20, 28), 1)
+        cv2.line(image, (x - 2, 194), (x + 2, 197), (48, 38, 62), 1)
         cv2.line(image, (x - 2, 1603 + (i % 3)), (x + 2, 1606 + (i % 3)),
-                 (35, 38, 18), 1)
+                 (65, 70, 35), 1)
 
     # 上方型号字样、下方条码样式干扰均远离孔轨道。
     cv2.putText(image, "FUJI 400", (420, 50), cv2.FONT_HERSHEY_SIMPLEX,
