@@ -184,9 +184,9 @@ def _fit_regular_sequence(points, pitch_min, pitch_max, tolerance):
     return inlier_points, float(pitch), keys, residual
 
 
-def _contrast_energy(gray):
+def _contrast_energy(img_bgr):
     """多通道局部反差：同时保留亮/暗极性与低饱和度彩色痕迹。"""
-    lab = cv2.cvtColor(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR), cv2.COLOR_BGR2LAB)
+    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
     light = lab[:, :, 0]
     aa = lab[:, :, 1].astype(np.float32)
     bb = lab[:, :, 2].astype(np.float32)
@@ -325,11 +325,11 @@ def _detect_horizontal_film(img_bgr, bounds=None):
     _, by0, _, by1 = bounds
     photo_h = max(1, by1 - by0)
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-    energy = _contrast_energy(gray)
+    energy = _contrast_energy(img_bgr)
 
     # 仅搜索紧贴照片边缘的片基窄带，远离顶部型号文字和底部条码。
-    margin = max(8, int(photo_h * 0.012))
-    band = max(35, int(photo_h * 0.075))
+    margin = max(2, int(photo_h * 0.0015))
+    band = max(45, int(photo_h * 0.08))
     top_start = max(0, by0 - band)
     top_end = max(top_start + 12, by0 - margin)
     bottom_start = min(h - 12, by1 + margin)
