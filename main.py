@@ -442,60 +442,133 @@ def apply_white(img_bgr, mask, color=255):
 
 
 
+def _find_photo_frame_bounds(img_bgr):
+    """通过照片主体四条边缘的亮度跃迁定位画面范围，不依赖色罩和画面特征。"""
+    h, w = img_bgr.shape[:2]
+    rotated = h > w
+    work = cv2.rotate(img_bgr, cv2.ROTATE_90_CLOCKWISE) if rotated else img_bgr
+    H, W = work.shape[:2]
+    gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+    def smooth(profile):
+        k = 31
+        return np.convolve(profile, np.ones(k, np.float32) / k, mode="same")
+
+    row_profile = smooth(gray[:, int(W * 0.20):int(W * 0.80)].mean(axis=1))
+    row_grad = np.gradient(row_profile)
+    col_profile = smooth(gray[int(H * 0.30):int(H * 0.70), :].mean(axis=0))
+    col_grad = np.gradient(col_profile)
+
+    def strongest(grad, lo, hi, sign):
+        lo, hi = max(1, int(lo)), min(len(grad) - 1, int(hi))
+        if hi <= lo:
+            return None, 0.0
+        values = sign * grad[lo:hi]
+        idx = lo + int(np.argmax(values))
+        return idx, float(values.max())
+
+    top, ts = strongest(row_grad, H * 0.08, H * 0.35, -1)
+    bottom, bs = strongest(row_grad, H * 0.72, H * 0.94, 1)
+    left, ls = strongest(col_grad, W * 0.00, W * 0.20, -1)
+    right, rs = strongest(col_grad, W * 0.80, W * 1.00, 1)
+    if None in (top, bottom, left, right) or min(ts, bs, ls, rs) < 0.35:
+        return None
+    if right - left < W * 0.45 or bottom - top < H * 0.35:
+        return None
+    if not rotated:
+        return int(left), int(top), int(right), int(bottom)
+    return int(top), int(h - right), int(bottom), int(h - left)
+
+
+def detect_reference_white_holes(reference_bgr):
+    """参考图专用：直接识别白色圆角矩形齿孔，不要求去色罩。"""
+    if reference_bgr is None:
+        return [], {"reason": "参考照片为空"}
+    bounds = _find_photo_frame_bounds(reference_bgr)
+    if bounds is None:
+        return [], {"reason": "无法可靠定位参考照片的画面边界"}
+
+    h, w = reference_bgr.shape[:2]
+    long_edge = float(max(h, w))
+    gray = cv2.cvtColor(reference_bgr, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(reference_bgr, cv2.COLOR_BGR2HSV)
+    white = ((gray >= 205) & (hsv[:, :, 1] <= 100)).astype(np.uint8)
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(white, 8)
+
+    bx0, by0, bx1, by1 = bounds
+    candidates = []
+    for i in range(1, count):
+        x, y, bw, bh, area = [int(v) for v in stats[i]]
+        ratio = bw / float(max(1, bh))
+        if not (0.040 * long_edge <= bw <= 0.065 * long_edge):
+            continue
+        if not (0.060 * long_edge <= bh <= 0.090 * long_edge):
+            continue
+        if not (0.58 <= ratio <= 0.82) or area < bw * bh * 0.68:
+            continue
+        cx, cy = centers[i]
+        if not (cy < by0 or cy > by1):
+            continue
+        candidates.append((float(cx), float(cy), x, y, bw, bh))
+
+    if len(candidates) != 16:
+        return [], {"reason": f"白色矩形齿孔应为 16 个，实际检测到 {len(candidates)} 个"}
+    candidates.sort(key=lambda p: p[1])
+    top_row, bottom_row = candidates[:8], candidates[8:]
+    rows = []
+    for row in (top_row, bottom_row):
+        row.sort(key=lambda p: p[0])
+        xs = np.asarray([p[0] for p in row], dtype=np.float32)
+        ys = np.asarray([p[1] for p in row], dtype=np.float32)
+        gaps = np.diff(xs)
+        pitch = float(np.median(gaps))
+        if np.any(gaps <= 0) or np.sqrt(np.mean((gaps - pitch) ** 2)) > pitch * 0.04:
+            return [], {"reason": "白色齿孔中心点间距不均匀"}
+        slope, intercept = np.polyfit(xs, ys, 1)
+        line_rms = float(np.sqrt(np.mean((ys - (slope * xs + intercept)) ** 2)))
+        if line_rms > max(3.0, long_edge * 0.002):
+            return [], {"reason": "白色齿孔中心点不在同一条直线上"}
+        rows.append(row)
+
+    boxes = []
+    for upper, lower in zip(rows[0], rows[1]):
+        for p in (upper, lower):
+            boxes.append([float(p[2]), float(p[3]), float(p[4]), float(p[5])])
+    return boxes, {"count": 16, "photo_bounds": bounds, "threshold": 205}
+
+
 def map_reference_boxes(reference_bgr, target_bgr, reference_boxes):
-    """Map 16 reference sprocket boxes to the target image using feature matching."""
+    """依据两张照片的画面矩形边界做比例映射，不使用 SIFT/ORB 画面特征。"""
     if reference_bgr is None or target_bgr is None or len(reference_boxes) != 16:
-        return [], {"reason": "参考照片必须先识别出完整的 16 个齿孔"}
+        return [], {"reason": "参考照片必须先识别出完整的 16 个白色齿孔"}
+    ref_bounds = _find_photo_frame_bounds(reference_bgr)
+    dst_bounds = _find_photo_frame_bounds(target_bgr)
+    if ref_bounds is None or dst_bounds is None:
+        return [], {"reason": "无法同时定位参考照片和当前照片的画面边界"}
 
-    ref_gray = cv2.cvtColor(reference_bgr, cv2.COLOR_BGR2GRAY)
-    dst_gray = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY)
-    try:
-        detector = cv2.SIFT_create(nfeatures=6000, contrastThreshold=0.015)
-        norm = cv2.NORM_L2
-    except Exception:
-        detector = cv2.ORB_create(nfeatures=8000, fastThreshold=7)
-        norm = cv2.NORM_HAMMING
-
-    kp1, des1 = detector.detectAndCompute(ref_gray, None)
-    kp2, des2 = detector.detectAndCompute(dst_gray, None)
-    if des1 is None or des2 is None or len(kp1) < 8 or len(kp2) < 8:
-        return [], {"reason": "两张照片缺少足够的共同画面特征"}
-
-    matcher = cv2.BFMatcher(norm)
-    pairs = matcher.knnMatch(des1, des2, k=2)
-    good = [m for pair in pairs if len(pair) == 2
-            for m, n in [pair] if m.distance < 0.72 * n.distance]
-    if len(good) < 10:
-        return [], {"reason": f"共同特征点不足（{len(good)} 个）"}
-
-    src = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-    dst = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-    H, inlier_mask = cv2.findHomography(src, dst, cv2.RANSAC, 3.0,
-                                        maxIters=5000, confidence=0.999)
-    if H is None or inlier_mask is None:
-        return [], {"reason": "无法建立可靠的透视映射"}
-
-    inliers = int(inlier_mask.sum())
-    ratio = inliers / max(1, len(good))
-    if inliers < 8 or ratio < 0.30:
-        return [], {"reason": f"匹配几何不稳定（内点 {inliers}/{len(good)}）"}
+    rx0, ry0, rx1, ry1 = ref_bounds
+    tx0, ty0, tx1, ty1 = dst_bounds
+    sx = (tx1 - tx0) / float(rx1 - rx0)
+    sy = (ty1 - ty0) / float(ry1 - ry0)
+    if not (0.5 <= sx <= 2.0 and 0.5 <= sy <= 2.0):
+        return [], {"reason": "两张照片的画面尺寸差异过大，无法安全映射"}
 
     th, tw = target_bgr.shape[:2]
     mapped = []
     for x, y, bw, bh in reference_boxes:
-        corners = np.float32([[x, y], [x + bw, y],
-                              [x + bw, y + bh], [x, y + bh]]).reshape(-1, 1, 2)
-        q = cv2.perspectiveTransform(corners, H).reshape(-1, 2)
-        if not np.isfinite(q).all():
-            return [], {"reason": "齿孔位置映射出现无效坐标"}
-        x0, y0 = q.min(axis=0)
-        x1, y1 = q.max(axis=0)
-        if x0 < 0 or y0 < 0 or x1 >= tw or y1 >= th or x1 <= x0 or y1 <= y0:
+        x0 = tx0 + (float(x) - rx0) * sx
+        y0 = ty0 + (float(y) - ry0) * sy
+        nw, nh = float(bw) * sx, float(bh) * sy
+        if x0 < 0 or y0 < 0 or x0 + nw > tw or y0 + nh > th:
             return [], {"reason": "部分齿孔映射到当前照片画面之外"}
-        mapped.append([float(x0), float(y0), float(x1-x0), float(y1-y0)])
-
-    return mapped, {"matches": len(good), "inliers": inliers,
-                    "inlier_ratio": float(ratio)}
+        mapped.append([x0, y0, nw, nh])
+    return mapped, {
+        "method": "photo_frame_bounds",
+        "reference_bounds": ref_bounds,
+        "target_bounds": dst_bounds,
+        "scale_x": float(sx),
+        "scale_y": float(sy)
+    }
 
 
 # ---------------- GUI ----------------
@@ -573,7 +646,7 @@ class App:
         tk.Label(side, textvariable=self.reference_var, bg="#292929",
                  fg="#cccccc", wraplength=175, justify="left",
                  font=("Arial", 9)).pack(anchor="w", padx=12, pady=(8, 12))
-        tk.Label(side, text="要求是同一张底片、同一个画面。程序会匹配共同画面特征，将参考照片中的齿孔位置映射到当前照片。",
+        tk.Label(side, text="参考照片无需去色罩。程序先定位照片范围，再识别白色齿孔，并按照片范围比例映射；不匹配画面内容。",
                  bg="#292929", fg="#999999", wraplength=175,
                  justify="left", font=("Arial", 9)).pack(
                      anchor="w", padx=12, pady=4)
@@ -618,7 +691,7 @@ class App:
             messagebox.showinfo(APP_NAME, "请先打开需要修复的当前照片")
             return
         path = filedialog.askopenfilename(
-            title="选择同一张底片的翻拍前参考照片",
+            title="选择同一张底片的参考照片（无需去色罩）",
             filetypes=[("图片", "*.jpg *.jpeg *.png *.tif *.tiff *.bmp"),
                        ("所有文件", "*.*")])
         if not path:
@@ -628,15 +701,16 @@ class App:
             messagebox.showerror(APP_NAME, "无法读取辅助照片")
             return
 
-        self.status_var.set("正在参考照片中识别齿孔…")
+        self.status_var.set("正在定位照片范围并识别白色齿孔…")
         self.root.update_idletasks()
-        ref_boxes = complete_grid(detect_holes(reference), reference.shape)
+        ref_boxes, detection_info = detect_reference_white_holes(reference)
         if len(ref_boxes) != 16:
             messagebox.showwarning(
                 APP_NAME,
-                f"辅助照片中只识别到 {len(ref_boxes)} 个齿孔，无法可靠映射。"
-                "\n请选一张能完整看到同一张底片 16 个齿孔的照片。")
-            self.status_var.set("辅助照片识别未通过；当前照片未改变")
+                "参考照片识别未通过：\n" +
+                detection_info.get("reason", "没有找到完整的白色齿孔") +
+                "\n\n参考照片无需去色罩；请确保同一张底片的上下齿孔清晰可见。")
+            self.status_var.set("参考照片识别未通过；当前照片未改变")
             return
 
         mapped, info = map_reference_boxes(reference, self.img, ref_boxes)
@@ -658,7 +732,7 @@ class App:
         self.reference_var.set(os.path.basename(path) +
                                f"\n已映射 16 个齿孔（匹配内点 {info['inliers']}）")
         self.refresh()
-        self.status_var.set("辅助识别完成：已映射 16 个齿孔；请检查叠加位置，确认后再保存")
+        self.status_var.set("辅助识别完成：已按照片范围映射 16 个白色齿孔；请检查绿色中心点和边框，确认后再保存")
 
     def clear_reference_photo(self):
         self.reference_img = None
