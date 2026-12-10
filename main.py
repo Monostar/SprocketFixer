@@ -719,7 +719,7 @@ class App:
                 APP_NAME,
                 "无法可靠地将辅助照片映射到当前照片：\n" +
                 info.get("reason", "几何匹配失败") +
-                "\n\n请确认两张照片是同一张底片、同一个画面，且有足够的共同画面细节。")
+                "\n\n请确认两张照片是同一张底片，且照片范围完整可见。")
             self.status_var.set("辅助照片映射失败；当前检测结果未改变")
             return
 
@@ -730,7 +730,7 @@ class App:
         self.def_w = float(np.median(arr[:, 2]))
         self.def_h = float(np.median(arr[:, 3]))
         self.reference_var.set(os.path.basename(path) +
-                               f"\n已映射 16 个齿孔（匹配内点 {info['inliers']}）")
+                               f"\n已映射 16 个齿孔（按照片范围映射）")
         self.refresh()
         self.status_var.set("辅助识别完成：已按照片范围映射 16 个白色齿孔；请检查绿色中心点和边框，确认后再保存")
 
